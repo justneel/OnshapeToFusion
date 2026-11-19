@@ -1,0 +1,732 @@
+"""OnshapeLink: link Onshape parts into a Fusion design and update them in place.
+
+Each linked Onshape part lives in its own Fusion component, inside a Base
+Feature. "Update from Onshape" re-exports the parts and swaps the geometry
+with BaseFeature.updateBody(), so the Fusion body stays the same object and
+CAM setups and toolpaths that reference it are kept (regenerate them after).
+"""
+
+import importlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+import traceback
+
+import adsk.core
+import adsk.fusion
+
+from . import cam_remap
+from . import onshape_client as osc
+
+# Fusion re-runs this file when the add-in restarts but keeps imported
+# submodules cached, so reload the client to pick up code changes.
+importlib.reload(osc)
+importlib.reload(cam_remap)
+cam_remap.log = osc.log
+
+ATTR_GROUP = "OnshapeLink"
+ATTR_DOC = "document"  # legacy (v0.1): on the Design: {host, did, wvm, wvmid}
+ATTR_LINK = "link"  # on each BaseFeature: {host, did, wvm, wvmid, eid, partId, name, studio}
+DOC_KEYS = ("host", "did", "wvm", "wvmid")
+
+CMD_LINK = "OnshapeLink_Link"
+CMD_UPDATE = "OnshapeLink_Update"
+CMD_DO_LINK = "OnshapeLink_DoLink"  # hidden; run by the picker palette
+PALETTE_ID = "OnshapeLink_Picker"
+REPLY_EVENT = "OnshapeLink_Reply"  # custom event: background thread -> main thread
+UPDATE_EVENT = "OnshapeLink_Update_Progress"
+CMD_APPLY_UPDATE = "OnshapeLink_ApplyUpdate"  # hidden; swaps geometry after export
+PANEL_ID = "OnshapeLink_Panel"
+DESIGN_WS = "FusionSolidEnvironment"
+CAM_WS = "CAMEnvironment"
+
+_app = None
+_ui = None
+_handlers = []  # keep event handlers alive
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+def _design():
+    doc = _app.activeDocument
+    if not doc:
+        raise osc.OnshapeError("Open a Fusion design first.")
+    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
+    if not design:
+        raise osc.OnshapeError("The active document has no design.")
+    if design.designType != adsk.fusion.DesignTypes.ParametricDesignType:
+        raise osc.OnshapeError(
+            "OnshapeLink needs a parametric design (with timeline). "
+            "Turn on 'Capture Design History' for this design first.")
+    return design
+
+
+def _links(design):
+    """[(BaseFeature, link_dict)] for every linked part still in the design."""
+    legacy = design.attributes.itemByName(ATTR_GROUP, ATTR_DOC)
+    legacy = json.loads(legacy.value) if legacy else {}
+    out = []
+    for attr in design.findAttributes(ATTR_GROUP, ATTR_LINK):
+        bf = adsk.fusion.BaseFeature.cast(attr.parent)
+        if bf and bf.isValid:
+            link = json.loads(attr.value)
+            for k in DOC_KEYS:
+                link.setdefault(k, legacy.get(k))
+            out.append((bf, link))
+    return out
+
+
+def _doc_key(d):
+    return tuple(d[k] for k in DOC_KEYS)
+
+
+def _extent_cm(bodies):
+    lo = [min(b.boundingBox.minPoint.asArray()[i] for b in bodies) for i in range(3)]
+    hi = [max(b.boundingBox.maxPoint.asArray()[i] for b in bodies) for i in range(3)]
+    return [h - l for l, h in zip(lo, hi)]
+
+
+def _bodies_from_file(path, name):
+    """Read an exported ACIS (.sat) file into TemporaryBRepBody objects.
+
+    Fusion's reader ignores the unit in the SAT header and takes the numbers
+    as cm, Fusion's internal unit. Onshape writes mm, so scale by the header's
+    mm-per-unit / 10.
+    """
+    tbm = adsk.fusion.TemporaryBRepManager.get()
+    bodies = tbm.createFromFile(path)
+    result = [bodies.item(i) for i in range(bodies.count)] if bodies else []
+    if not result:
+        raise osc.OnshapeError("Fusion could not read the geometry Onshape exported for %s." % name)
+    scale = osc.sat_mm_per_unit(path) / 10.0
+    if abs(scale - 1.0) > 1e-9:
+        m = adsk.core.Matrix3D.create()
+        for i in range(3):
+            m.setCell(i, i, scale)
+        for body in result:
+            if not tbm.transform(body, m):
+                raise osc.OnshapeError("Could not scale %s to the right units." % name)
+    size = _extent_cm(result)
+    osc.log("import %s: scaled by %g, size %.1f x %.1f x %.1f mm"
+            % ((name, scale) + tuple(10 * v for v in size)))
+    return result
+
+
+def _is_part_design(design):
+    """Fusion "Part" designs hold a single component, so no child components."""
+    try:
+        return design.designIntent == adsk.fusion.DesignIntentTypes.PartDesignIntentType
+    except Exception:  # older Fusion without design intents
+        return False
+
+
+def _with_design_workspace(fn):
+    """Run fn() in the Design workspace, then return to the previous one."""
+    ws = _ui.activeWorkspace
+    prev = ws.id if ws else None
+    if prev != DESIGN_WS:
+        _ui.workspaces.itemById(DESIGN_WS).activate()
+    try:
+        return fn()
+    finally:
+        if prev and prev != DESIGN_WS:
+            w = _ui.workspaces.itemById(prev)
+            if w:
+                w.activate()
+
+
+def _report_error(e):
+    if isinstance(e, osc.OnshapeError):
+        _ui.messageBox(str(e), "OnshapeLink")
+    else:
+        _ui.messageBox("OnshapeLink failed:\n" + traceback.format_exc(), "OnshapeLink")
+
+
+def _name_bodies(bf, name):
+    bodies = bf.bodies
+    for i in range(bodies.count):
+        bodies.item(i).name = name if bodies.count == 1 else "%s (%d)" % (name, i + 1)
+
+
+# ---------------------------------------------------------------------------
+# Link: an HTML palette to pick a document and parts, then a hidden command
+# that does the import (so it is one undoable step).
+# ---------------------------------------------------------------------------
+class _DocCache:
+    """Background-loaded list of every Onshape document."""
+
+    def __init__(self):
+        self.docs = None
+        self.error = None
+        self.thread = None
+
+    def start(self, client):
+        self.docs, self.error = None, None
+
+        def work():
+            try:
+                self.docs = client.documents()
+            except Exception as e:  # reported when the palette asks for it
+                self.error = e
+
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+
+    def get(self):
+        if self.thread:
+            self.thread.join()  # network only; no Fusion calls in the thread
+        if self.error:
+            raise self.error
+        return self.docs or []
+
+
+_doc_cache = _DocCache()
+_pending_link = None  # {"doc": {...}, "parts": [...]} handed from palette to command
+
+
+def _show_picker():
+    pal = _ui.palettes.itemById(PALETTE_ID)
+    if pal:
+        pal.isVisible = True
+        pal.sendInfoToHTML("open", "")
+        return
+    html = os.path.join(os.path.dirname(os.path.abspath(__file__)), "picker", "picker.html")
+    args = (PALETTE_ID, "Link Onshape Parts", html, True, True, True, 460, 660)
+    try:
+        pal = _ui.palettes.add(*args, True)  # True = Qt web browser
+    except Exception:
+        pal = _ui.palettes.add(*args)
+    pal.dockingState = adsk.core.PaletteDockingStates.PaletteDockStateFloating
+    h = PickerMessage()
+    pal.incomingFromHTML.add(h)
+    _handlers.append(h)
+
+
+def _hide_picker():
+    pal = _ui.palettes.itemById(PALETTE_ID)
+    if pal:
+        pal.isVisible = False
+
+
+class PickerMessage(adsk.core.HTMLEventHandler):
+    """Requests from picker.html.
+
+    Anything that talks to Onshape runs on a background thread so Fusion stays
+    responsive: the handler answers {"pending": true} at once, and the result
+    is sent back later through a custom event as a "reply" message.
+    """
+
+    def notify(self, args):
+        args = adsk.core.HTMLEventArgs.cast(args)
+        try:
+            data = json.loads(args.data or "{}")
+            req = data.pop("_req", None)
+            result = self.handle(args.action, data)
+            if callable(result):
+                threading.Thread(target=_run_async, args=(req, args.action, result),
+                                 daemon=True).start()
+                result = {"pending": True}
+            args.returnData = json.dumps(result)
+        except Exception as e:
+            args.returnData = json.dumps({"error": _error_text(e)})
+
+    def handle(self, action, data):
+        """Return a dict (answered now) or a function (run in the background).
+
+        Fusion API calls must stay on the main thread, so they happen here,
+        before the background part starts.
+        """
+        global _pending_link
+        if action == "recentDocs":
+            client = osc.OnshapeClient.from_config()
+            linked = sorted({l["did"] for _, l in _safe_links()})
+
+            def work():
+                _doc_cache.start(client)  # full list for searching, in parallel
+                return {"docs": client.documents(newer_than=data.get("since")),
+                        "linkedDocs": linked}
+            return work
+        if action == "allDocs":
+            return lambda: {"docs": _doc_cache.get()}
+        if action == "parts":
+            client = osc.OnshapeClient.from_config()
+            linked = [[l["eid"], l["partId"]] for _, l in _safe_links() if l["did"] == data["did"]]
+            return lambda: {"studios": client.list_all(data["did"], data["wvm"], data["wvmid"]),
+                            "linked": linked}
+        if action == "link":
+            # 1) Export from Onshape in the background (the panel shows progress).
+            _design()  # fail early, inside the palette, if there is no usable design
+            d = data["doc"]
+            doc = {"host": "cad.onshape.com", "did": d["did"], "wvm": d["wvm"],
+                   "wvmid": d["wvmid"], "name": d.get("name", "")}
+            parts = []
+            for p in data["parts"]:
+                part = {k: doc[k] for k in DOC_KEYS}
+                part.update(eid=p["eid"], partId=p["partId"], name=p["name"], studio=p["studio"])
+                parts.append(part)
+            client = osc.OnshapeClient.from_config(doc["host"])
+
+            def work():
+                global _pending_link
+                tmp = tempfile.mkdtemp(prefix="onshapelink_")
+                try:
+                    paths = client.export_parts(doc["did"], doc["wvm"], doc["wvmid"], parts, tmp)
+                except Exception:
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    raise
+                _pending_link = {"doc": doc, "parts": parts, "paths": paths, "tmp": tmp}
+                return {"exported": len(parts)}
+            return work
+        if action == "import":
+            # 2) Bring the exported files into the design, as one undoable command.
+            _ui.commandDefinitions.itemById(CMD_DO_LINK).execute()
+            return {"ok": True}
+        if action == "close":
+            _hide_picker()
+            return {"ok": True}
+        raise osc.OnshapeError("Unknown request: " + action)
+
+
+def _error_text(e):
+    return str(e) if isinstance(e, osc.OnshapeError) else "%s: %s" % (type(e).__name__, e)
+
+
+def _run_async(req, action, work):
+    """Background thread: run work() and hand the result to the main thread."""
+    t0 = time.time()
+    try:
+        reply = {"_req": req, "result": work()}
+    except Exception as e:
+        reply = {"_req": req, "error": _error_text(e)}
+    osc.log("panel %s took %.2fs%s" % (action, time.time() - t0,
+                                      " (error: %s)" % reply["error"] if "error" in reply else ""))
+    _app.fireCustomEvent(REPLY_EVENT, json.dumps(reply))  # thread-safe
+
+
+class ReplyReady(adsk.core.CustomEventHandler):
+    """Main thread: forward a background result to the palette."""
+
+    def notify(self, args):
+        pal = _ui.palettes.itemById(PALETTE_ID)
+        if pal:
+            pal.sendInfoToHTML("reply", args.additionalInfo)
+
+
+def _safe_links():
+    try:
+        return _links(_design())
+    except Exception:
+        return []
+
+
+class LinkCreated(adsk.core.CommandCreatedEventHandler):
+    """Toolbar button: just opens the picker palette."""
+
+    def notify(self, args):
+        cmd = args.command
+        cmd.isAutoExecute = True
+        h = LinkOpen()
+        cmd.execute.add(h)
+        _handlers.append(h)
+
+
+class LinkOpen(adsk.core.CommandEventHandler):
+    def notify(self, args):
+        try:
+            _design()
+            osc.load_config()
+            _show_picker()
+        except Exception as e:
+            _report_error(e)
+
+
+class DoLinkCreated(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args):
+        cmd = args.command
+        cmd.isAutoExecute = True
+        h = DoLinkExecute()
+        cmd.execute.add(h)
+        _handlers.append(h)
+
+
+class DoLinkExecute(adsk.core.CommandEventHandler):
+    def notify(self, args):
+        global _pending_link
+        job, _pending_link = _pending_link, None
+        if not job:
+            _notify_picker("linked", {"error": "Nothing to import. Try Link again."})
+            return
+        try:
+            n = _with_design_workspace(lambda: _link(job))
+            _notify_picker("linked", {"count": n})
+        except Exception as e:
+            osc.log("link failed: " + traceback.format_exc())
+            _notify_picker("linked", {"error": _error_text(e)})
+        finally:
+            shutil.rmtree(job["tmp"], ignore_errors=True)
+
+
+def _notify_picker(action, data):
+    pal = _ui.palettes.itemById(PALETTE_ID)
+    if pal:
+        pal.sendInfoToHTML(action, json.dumps(data))
+    elif "error" in data:
+        _ui.messageBox(data["error"], "OnshapeLink")
+
+
+def _link(job):
+    """Add each exported part as a Base Feature. Returns the number linked."""
+    design = _design()
+    root = design.rootComponent
+    single = _is_part_design(design)  # Part design: bodies go in the root
+    for part in job["parts"]:
+        key = (part["eid"], part["partId"])
+        bodies = _bodies_from_file(job["paths"][key], part["name"])
+        if single:
+            comp = root
+        else:
+            occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
+            comp = occ.component
+            comp.name = part["name"]
+        bf = comp.features.baseFeatures.add()
+        bf.startEdit()
+        for b in bodies:
+            comp.bRepBodies.add(b, bf)
+        bf.finishEdit()
+        bf.name = "Onshape: " + part["name"]
+        _name_bodies(bf, part["name"])
+        bf.attributes.add(ATTR_GROUP, ATTR_LINK, json.dumps(part))
+    return len(job["parts"])
+
+
+# ---------------------------------------------------------------------------
+# Update command: re-export every linked part and swap geometry in place
+# ---------------------------------------------------------------------------
+class UpdateCreated(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args):
+        cmd = args.command
+        cmd.isAutoExecute = True
+        h = UpdateExecute()
+        cmd.execute.add(h)
+        _handlers.append(h)
+
+
+class UpdateExecute(adsk.core.CommandEventHandler):
+    """Button: check Onshape and export on a background thread (Fusion stays
+    responsive, a progress dialog shows what is happening), then hand off to
+    the hidden apply command to swap the geometry."""
+
+    def notify(self, args):
+        global _update_pd
+        try:
+            if _update_pd is not None:
+                raise osc.OnshapeError("An update is already running.")
+            design = _design()
+            links = _links(design)
+            if not links:
+                raise osc.OnshapeError(
+                    "No linked Onshape parts here. Use 'Link Onshape Parts' first.")
+            by_doc = {}
+            for _, l in links:
+                by_doc.setdefault(_doc_key(l), []).append(dict(l))
+            jobs = [{"doc": dict(zip(DOC_KEYS, k)), "links": ls} for k, ls in by_doc.items()]
+            clients = {k: osc.OnshapeClient.from_config(k[0]) for k in by_doc}
+            _update_pd = _ui.createProgressDialog()
+            _update_pd.cancelButtonText = "Hide"
+            _update_pd.isBackgroundTranslucent = False
+            # min/max must differ; progressValue stays 0 (the message carries the status).
+            _update_pd.show("Updating from Onshape", "Checking Onshape for changes...", 0, 1)
+            threading.Thread(target=_update_worker, args=(jobs, clients), daemon=True).start()
+        except Exception as e:
+            if _update_pd:
+                _update_pd.hide()
+                _update_pd = None
+            _report_error(e)
+
+
+_update_pd = None  # progress dialog while an update runs
+_update_result = None  # handed from the worker thread to the apply command
+
+
+def _link_key(l):
+    return "%s|%s|%s" % (l["did"], l["eid"], l["partId"])
+
+
+def _update_progress(msg):
+    _app.fireCustomEvent(UPDATE_EVENT, json.dumps({"type": "progress", "msg": msg}))
+
+
+def _update_worker(jobs, clients):
+    """Background thread: no Fusion API calls except fireCustomEvent."""
+    global _update_result
+    t0 = time.time()
+    res = {"paths": {}, "names": {}, "missing": [], "errors": [], "tmp": None}
+    try:
+        res["tmp"] = tempfile.mkdtemp(prefix="onshapelink_")
+        for job in jobs:
+            doc = job["doc"]
+            try:
+                client = clients[_doc_key(doc)]
+                # Only the linked Part Studios: the whole-document list can be slow.
+                current = {}
+                for eid in sorted({l["eid"] for l in job["links"]}):
+                    current.update(client.studio_parts(doc["did"], doc["wvm"], doc["wvmid"], eid))
+                todo = [l for l in job["links"] if (l["eid"], l["partId"]) in current]
+                res["missing"] += [l["name"] for l in job["links"]
+                                   if (l["eid"], l["partId"]) not in current]
+                if not todo:
+                    continue
+                _update_progress("Exporting %d part(s) from Onshape..." % len(todo))
+                paths = client.export_parts(doc["did"], doc["wvm"], doc["wvmid"], todo, res["tmp"])
+                for l in todo:
+                    k = (l["eid"], l["partId"])
+                    res["paths"][_link_key(l)] = paths[k]
+                    res["names"][_link_key(l)] = current[k]["name"]
+            except Exception as e:
+                osc.log("update export failed: %s" % _error_text(e))
+                res["errors"].append(_error_text(e))
+    except Exception as e:
+        res["errors"].append(_error_text(e))
+    finally:
+        osc.log("update export took %.2fs" % (time.time() - t0))
+        _update_result = res
+        _app.fireCustomEvent(UPDATE_EVENT, json.dumps({"type": "done"}))
+
+
+class UpdateEvent(adsk.core.CustomEventHandler):
+    """Main thread: progress messages and completion from the worker."""
+
+    def notify(self, args):
+        global _update_pd
+        msg = json.loads(args.additionalInfo)
+        if msg["type"] == "progress" and _update_pd:
+            _update_pd.message = msg["msg"]
+        elif msg["type"] == "regen":
+            try:
+                n = cam_remap.regenerate(_design())
+                osc.log("regenerating toolpaths: Fusion queued %s operation(s)" % n)
+            except Exception:
+                osc.log("regenerate failed: " + traceback.format_exc())
+                _ui.messageBox("Could not regenerate toolpaths:\n" + traceback.format_exc(),
+                               "OnshapeLink")
+        elif msg["type"] == "done":
+            # Close the dialog first: Fusion will not start a command while a
+            # progress dialog is showing. The swap itself is quick.
+            if _update_pd:
+                _update_pd.hide()
+                _update_pd = None
+            _ui.commandDefinitions.itemById(CMD_APPLY_UPDATE).execute()
+
+
+class ApplyUpdateCreated(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args):
+        cmd = args.command
+        cmd.isAutoExecute = True
+        h = ApplyUpdateExecute()
+        cmd.execute.add(h)
+        _handlers.append(h)
+
+
+class ApplyUpdateExecute(adsk.core.CommandEventHandler):
+    def notify(self, args):
+        global _update_pd, _update_result
+        res, _update_result = _update_result, None
+        try:
+            if res:
+                _with_design_workspace(lambda: _apply_update(res))
+        except Exception as e:
+            _report_error(e)
+        finally:
+            if _update_pd:
+                _update_pd.hide()
+                _update_pd = None
+            if res and res["tmp"]:
+                shutil.rmtree(res["tmp"], ignore_errors=True)
+
+
+def _apply_update(res):
+    design = _design()
+    targets = [(bf, l) for bf, l in _links(design) if _link_key(l) in res["paths"]]
+
+    # Remember what CAM selections point at before the geometry is replaced.
+    body_keys = []
+    for bf, l in targets:
+        for i in range(bf.bodies.count):
+            body_keys.append((bf.bodies.item(i), (_link_key(l), i)))
+    try:
+        snap = cam_remap.snapshot(design, body_keys)
+    except Exception:
+        osc.log("CAM snapshot failed: " + traceback.format_exc())
+        snap = []
+
+    updated, failed = [], []
+    for bf, l in targets:
+        k = _link_key(l)
+        try:
+            _swap_bodies(bf, _bodies_from_file(res["paths"][k], l["name"]))
+            l["name"] = res["names"].get(k, l["name"])
+            bf.attributes.add(ATTR_GROUP, ATTR_LINK, json.dumps(l))
+            _name_bodies(bf, l["name"])
+            updated.append(l["name"])
+        except Exception as e:
+            osc.log("update %s failed: %s" % (l["name"], traceback.format_exc()))
+            failed.append("%s: %s" % (l["name"], e))
+
+    # Point the CAM selections at the matching geometry on the new bodies.
+    fixed, broken = [], []
+    if snap:
+        new_bodies = {}
+        for bf, l in targets:
+            for i in range(bf.bodies.count):
+                new_bodies[(_link_key(l), i)] = bf.bodies.item(i)
+        try:
+            fixed, broken = cam_remap.remap(snap, new_bodies)
+        except Exception:
+            osc.log("CAM remap failed: " + traceback.format_exc())
+            broken = ["(could not re-link toolpath selections; see log)"]
+        osc.log("CAM remap: %d fixed, %d need re-picking: %s" % (len(fixed), len(broken), broken))
+
+    # Regenerate once this command has finished and the workspace is back:
+    # a toolpath job started inside the command does not survive it.
+    regen = bool(updated) and cam_remap._cam(design) is not None
+    if regen:
+        _app.fireCustomEvent(UPDATE_EVENT, json.dumps({"type": "regen"}))
+
+    msg = "Updated %d part(s) from Onshape." % len(updated)
+    if res["missing"]:
+        msg += "\n\nNo longer in Onshape (left unchanged):\n  " + "\n  ".join(res["missing"])
+    if failed or res["errors"]:
+        msg += "\n\nFailed:\n  " + "\n  ".join(failed + res["errors"])
+    if fixed:
+        msg += "\n\nToolpath selections re-linked: %d." % len(fixed)
+    if broken:
+        msg += ("\n\nThese selections are on geometry that changed; re-pick them:\n  "
+                + "\n  ".join(broken))
+    if regen:
+        msg += "\n\nOut-of-date toolpaths will regenerate when you close this message."
+    _ui.messageBox(msg, "OnshapeLink")
+
+
+def _swap_bodies(bf, new_bodies):
+    """Replace the base feature's bodies, keeping existing body identities."""
+    bf.startEdit()
+    try:
+        # In edit mode, bodies returns the base feature's source bodies.
+        src = bf.bodies
+        old = [src.item(i) for i in range(src.count)]
+        comp = bf.parentComponent
+        for i, nb in enumerate(new_bodies):
+            if i < len(old):
+                if not bf.updateBody(old[i], nb):
+                    raise osc.OnshapeError("Fusion refused to update the body.")
+            else:
+                comp.bRepBodies.add(nb, bf)
+        for extra in old[len(new_bodies):]:
+            extra.deleteMe()
+    finally:
+        bf.finishEdit()
+
+
+# ---------------------------------------------------------------------------
+# add-in lifecycle: an "Onshape" panel on the Design Solid tab and on every
+# Manufacture tab, with both buttons promoted (big icons).
+# ---------------------------------------------------------------------------
+def _resource_dir(name):
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources", name)
+    return d if os.path.isdir(d) else ""
+
+
+def _define(cmd_id, name, tip, handler_cls, icon=""):
+    defs = _ui.commandDefinitions
+    old = defs.itemById(cmd_id)
+    if old:
+        old.deleteMe()
+    cd = defs.addButtonDefinition(cmd_id, name, tip, _resource_dir(icon) if icon else "")
+    h = handler_cls()
+    cd.commandCreated.add(h)
+    _handlers.append(h)
+    return cd
+
+
+def _target_tabs():
+    tabs = []
+    ws = _ui.workspaces.itemById(DESIGN_WS)
+    if ws:
+        t = ws.toolbarTabs.itemById("SolidTab")
+        if t:
+            tabs.append(t)
+    ws = _ui.workspaces.itemById(CAM_WS)
+    if ws:
+        for i in range(ws.toolbarTabs.count):
+            tabs.append(ws.toolbarTabs.item(i))
+    return tabs
+
+
+def _panel_id(tab):
+    return "%s_%s" % (PANEL_ID, tab.id)
+
+
+def run(context):
+    global _app, _ui
+    try:
+        _app = adsk.core.Application.get()
+        _ui = _app.userInterface
+        buttons = [
+            _define(CMD_LINK, "Link Onshape Parts",
+                    "Search your Onshape documents, pick parts and bring them into this design.",
+                    LinkCreated, "link"),
+            _define(CMD_UPDATE, "Update from Onshape",
+                    "Re-fetch all linked Onshape parts and update them in place, "
+                    "keeping your CAM setups.", UpdateCreated, "update"),
+        ]
+        _define(CMD_DO_LINK, "Import Onshape Parts", "Imports the parts picked in the panel.",
+                DoLinkCreated)
+        _define(CMD_APPLY_UPDATE, "Apply Onshape Update", "Swaps in updated Onshape geometry.",
+                ApplyUpdateCreated)
+        for event_id, handler_cls in ((REPLY_EVENT, ReplyReady), (UPDATE_EVENT, UpdateEvent)):
+            try:
+                _app.unregisterCustomEvent(event_id)  # left over from a previous run
+            except Exception:
+                pass
+            ev = _app.registerCustomEvent(event_id)
+            h = handler_cls()
+            ev.add(h)
+            _handlers.append(h)
+        for tab in _target_tabs():
+            panel = tab.toolbarPanels.itemById(_panel_id(tab))
+            if not panel:
+                panel = tab.toolbarPanels.add(_panel_id(tab), "ONSHAPE", "", False)
+            for cd in buttons:
+                if not panel.controls.itemById(cd.id):
+                    ctrl = panel.controls.addCommand(cd)
+                    ctrl.isPromoted = True
+                    ctrl.isPromotedByDefault = True
+    except Exception:
+        if _ui:
+            _ui.messageBox("OnshapeLink failed to start:\n" + traceback.format_exc())
+
+
+def stop(context):
+    try:
+        if _update_pd:
+            _update_pd.hide()
+        for tab in _target_tabs():
+            panel = tab.toolbarPanels.itemById(_panel_id(tab))
+            if panel:
+                panel.deleteMe()
+        for cid in (CMD_LINK, CMD_UPDATE, CMD_DO_LINK, CMD_APPLY_UPDATE):
+            cd = _ui.commandDefinitions.itemById(cid)
+            if cd:
+                cd.deleteMe()
+        pal = _ui.palettes.itemById(PALETTE_ID)
+        if pal:
+            pal.deleteMe()
+        for event_id in (REPLY_EVENT, UPDATE_EVENT):
+            _app.unregisterCustomEvent(event_id)
+        _handlers.clear()
+    except Exception:
+        pass

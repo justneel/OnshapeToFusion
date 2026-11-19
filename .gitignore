@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+# Onshape API keys live in ~/.onshape_fusion/config.json, outside the repo.
+config.json

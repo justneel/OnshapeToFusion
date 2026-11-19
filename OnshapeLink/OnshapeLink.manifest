@@ -1,0 +1,13 @@
+{
+  "autodeskProduct": "Fusion360",
+  "type": "addin",
+  "id": "5b6f3a2e-9d41-4c1e-8f0a-6a7c2e1d9b34",
+  "author": "",
+  "description": {
+    "": "Link Onshape parts into a Fusion design and update them in place without losing CAM data."
+  },
+  "version": "0.1.0",
+  "runOnStartup": true,
+  "supportedOS": "windows|mac",
+  "editEnabled": true
+}

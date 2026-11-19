@@ -1,0 +1,406 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Link Onshape Parts</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1d2329; --muted: #6b7682; --line: #e3e7eb;
+    --hover: #f2f5f8; --sel: #e3eefc; --accent: #1a6fd8; --accent-fg: #fff;
+    --error: #b3261e; --ok: #1e8e3e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #26292d; --fg: #e8eaed; --muted: #9aa3ad; --line: #3a3f45;
+      --hover: #2f3338; --sel: #1f3a5c; --accent: #4a90e2; --accent-fg: #fff;
+      --error: #f28b82; --ok: #81c995;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 13px/1.35 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  .screen { display: none; flex-direction: column; height: 100%; }
+  .screen.on { display: flex; }
+  header { padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 14px; margin: 0 0 8px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  h1 .doc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  input[type=search] { width: 100%; padding: 6px 8px; font: inherit; color: var(--fg);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 5px; outline: none; }
+  input[type=search]:focus { border-color: var(--accent); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; min-height: 16px; }
+  .list { flex: 1; overflow-y: auto; padding: 4px 0; }
+  .row { display: flex; align-items: baseline; gap: 8px; padding: 6px 12px; cursor: default; user-select: none; }
+  .row:hover { background: var(--hover); }
+  .row.sel { background: var(--sel); }
+  .row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .tag { font-size: 11px; color: var(--accent); margin-left: 6px; }
+  footer { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
+  button { font: inherit; padding: 5px 14px; border-radius: 5px; border: 1px solid var(--line);
+    background: var(--bg); color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.link { border: none; padding: 2px 4px; color: var(--accent); background: none; }
+  .studio { margin: 4px 0 2px; }
+  .studio-head { display: flex; align-items: center; gap: 6px; padding: 6px 12px; font-weight: 600; }
+  .studio-head .count { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .part { display: flex; align-items: center; gap: 8px; padding: 4px 12px 4px 30px; }
+  .part:hover { background: var(--hover); }
+  .part.done { color: var(--muted); }
+  label { display: contents; }
+  .msg { padding: 24px 12px; color: var(--muted); text-align: center; }
+  .msg.err { color: var(--error); }
+  .spinner { display: inline-block; width: 16px; height: 16px; margin-right: 8px; vertical-align: -3px;
+    border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%;
+    animation: spin .8s linear infinite; }
+  .spinner.small { width: 11px; height: 11px; margin-right: 5px; vertical-align: -1px; border-width: 1.5px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .elapsed { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  footer .status { flex: 1; display: flex; align-items: center; color: var(--muted); font-size: 12px; min-width: 0; }
+  footer .status.err { color: var(--error); }
+  footer .status.ok { color: var(--ok); }
+</style>
+</head>
+<body>
+
+<section class="screen on" id="s-docs">
+  <header>
+    <h1>Choose an Onshape document</h1>
+    <input type="search" id="q" placeholder="Search all documents" autocomplete="off">
+    <div class="hint" id="docs-hint"></div>
+  </header>
+  <div class="list" id="docs"></div>
+  <footer>
+    <button id="cancel1">Cancel</button>
+    <button class="primary" id="next" disabled>Next</button>
+  </footer>
+</section>
+
+<section class="screen" id="s-parts">
+  <header>
+    <h1><button class="link" id="back" title="Back to documents">&larr;</button><span class="doc" id="doc-name"></span></h1>
+    <input type="search" id="pq" placeholder="Filter parts" autocomplete="off">
+    <div class="hint" id="parts-hint"></div>
+  </header>
+  <div class="list" id="parts"></div>
+  <footer>
+    <span class="status" id="status"></span>
+    <button id="cancel2">Cancel</button>
+    <button class="primary" id="link" disabled>Link parts</button>
+  </footer>
+</section>
+
+<script>
+const RECENT_DAYS = 30;
+const MAX_ROWS = 150;
+const $ = (id) => document.getElementById(id);
+
+let recent = [];        // docs modified in the last RECENT_DAYS
+let all = null;         // every doc, loaded on first search
+let loadingAll = null;  // promise while loading `all`
+let linkedDocs = [];    // doc ids this design already links to
+let shown = [];
+let selected = null;    // selected doc
+let studios = [];       // parts screen data
+let linkedParts = new Set();
+let picked = new Set();     // ticked part keys; survives filtering
+
+// ---- talking to Fusion ----------------------------------------------------
+function fusionReady() {
+  return new Promise((resolve) => {
+    const t = setInterval(() => {
+      if (window.adsk && adsk.fusionSendData) { clearInterval(t); resolve(); }
+    }, 50);
+  });
+}
+// Onshape requests run on a background thread in Fusion: the first answer is
+// {pending: true} and the real one arrives later as a "reply" message.
+let seq = 0;
+const waiting = new Map();
+async function call(action, data) {
+  const req = ++seq;
+  const raw = await adsk.fusionSendData(action, JSON.stringify(Object.assign({_req: req}, data || {})));
+  let res = JSON.parse(raw || "{}");
+  if (res.pending) {
+    const reply = await new Promise((resolve) => waiting.set(req, resolve));
+    if (reply.error) throw new Error(reply.error);
+    return reply.result;
+  }
+  if (res.error) throw new Error(res.error);
+  return res;
+}
+window.fusionJavaScriptHandler = {
+  handle(action, data) {
+    if (action === "open") start();
+    if (action === "linked" && onLinked) { onLinked(JSON.parse(data)); onLinked = null; }
+    if (action === "reply") {
+      const msg = JSON.parse(data);
+      const resolve = waiting.get(msg._req);
+      if (resolve) { waiting.delete(msg._req); resolve(msg); }
+    }
+    return "OK";
+  },
+};
+
+let onLinked = null;  // resolves when Fusion has finished importing
+
+// Footer status line: kind is "busy" (spinner + seconds), "ok", "err" or "".
+let statusTick = null;
+function setStatus(text, kind) {
+  clearInterval(statusTick);
+  const el = $("status");
+  el.className = "status" + (kind === "ok" ? " ok" : kind === "err" ? " err" : "");
+  el.innerHTML = (kind === "busy" ? '<span class="spinner small"></span>' : "") + esc(text) +
+    (kind === "busy" ? ' <span class="secs"></span>' : "");
+  if (kind === "busy") {
+    const t0 = Date.now(), secs = el.querySelector(".secs");
+    statusTick = setInterval(() => {
+      const n = Math.round((Date.now() - t0) / 1000);
+      secs.textContent = n >= 2 ? n + " s" : "";
+    }, 500);
+  }
+}
+
+// A spinner message with a running seconds counter.
+let tick = null;
+function loading(box, text) {
+  clearInterval(tick);
+  const t0 = Date.now();
+  box.innerHTML = '<div class="msg"><span class="spinner"></span>' + esc(text) +
+    '<div class="elapsed"></div></div>';
+  const el = box.querySelector(".elapsed");
+  tick = setInterval(() => {
+    if (!el.isConnected) return clearInterval(tick);
+    const s = Math.round((Date.now() - t0) / 1000);
+    el.textContent = s >= 2 ? s + " s" : "";
+  }, 500);
+}
+
+// ---- screen 1: documents ---------------------------------------------------
+function ago(iso) {
+  if (!iso) return "";
+  const days = Math.floor((Date.now() - Date.parse(iso)) / 864e5);
+  if (days <= 0) return "today";
+  if (days === 1) return "yesterday";
+  if (days < 30) return days + " days ago";
+  return iso.slice(0, 10);
+}
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+}
+
+function renderDocs() {
+  const q = $("q").value.trim().toLowerCase();
+  const words = q.split(/\s+/).filter(Boolean);
+  let source = recent, hint;
+  if (words.length) {
+    if (!all) { loadAll(); hint = "loading"; }
+    source = all || recent;
+  }
+  const matches = words.length
+    ? source.filter((d) => words.every((w) => (d.name + " " + d.owner).toLowerCase().includes(w)))
+    : source;
+  shown = matches.slice(0, MAX_ROWS);
+  if (selected && !shown.some((d) => d.id === selected.id)) selected = null;
+
+  const box = $("docs");
+  if (!shown.length) {
+    box.innerHTML = '<div class="msg">' + (words.length
+      ? (all ? "No documents match." : '<span class="spinner"></span>Loading all your documents...')
+      : "No documents modified in the last " + RECENT_DAYS + " days. Search to find older ones.") + "</div>";
+  } else {
+    box.innerHTML = shown.map((d, i) =>
+      '<div class="row' + (selected && selected.id === d.id ? " sel" : "") + '" data-i="' + i + '">' +
+      '<span class="name">' + esc(d.name) +
+      (linkedDocs.includes(d.id) ? '<span class="tag">linked</span>' : "") + "</span>" +
+      '<span class="meta">' + ago(d.modifiedAt) + "</span></div>").join("");
+  }
+  if (!hint) {
+    hint = words.length
+      ? matches.length + " match" + (matches.length === 1 ? "" : "es") +
+        (matches.length > shown.length ? " (showing " + shown.length + ")" : "")
+      : "Modified in the last " + RECENT_DAYS + " days. Type to search everything.";
+  }
+  if (hint === "loading") {
+    $("docs-hint").innerHTML = '<span class="spinner small"></span>Loading all your documents...';
+  } else {
+    $("docs-hint").textContent = hint;
+  }
+  $("next").disabled = !selected;
+}
+
+function loadAll() {
+  if (!loadingAll) {
+    loadingAll = call("allDocs").then((r) => { all = r.docs; renderDocs(); })
+      .catch((e) => { $("docs-hint").textContent = "Could not load documents: " + e.message; loadingAll = null; });
+  }
+  return loadingAll;
+}
+
+$("q").addEventListener("input", renderDocs);
+$("q").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (selected || shown.length === 1)) openDoc(selected || shown[0]);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    let i = selected ? shown.findIndex((d) => d.id === selected.id) : -1;
+    i = Math.max(0, Math.min(shown.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
+    selected = shown[i] || null;
+    renderDocs();
+    const row = document.querySelector('#docs .row[data-i="' + i + '"]');
+    if (row) row.scrollIntoView({block: "nearest"});
+  }
+});
+$("docs").addEventListener("click", (e) => {
+  const row = e.target.closest(".row");
+  if (!row) return;
+  selected = shown[+row.dataset.i];
+  // Update the highlight in place: re-rendering here would break double-click.
+  document.querySelectorAll("#docs .row.sel").forEach((r) => r.classList.remove("sel"));
+  row.classList.add("sel");
+  $("next").disabled = false;
+});
+$("docs").addEventListener("dblclick", (e) => {
+  const row = e.target.closest(".row");
+  if (row) openDoc(shown[+row.dataset.i]);
+});
+$("next").addEventListener("click", () => selected && openDoc(selected));
+
+// ---- screen 2: parts -------------------------------------------------------
+function show(id) {
+  document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("on", s.id === id));
+}
+
+async function openDoc(doc) {
+  selected = doc;
+  show("s-parts");
+  $("doc-name").textContent = doc.name;
+  $("pq").value = "";
+  $("parts-hint").textContent = "";
+  setStatus("", "");
+  setBusy(false);
+  loading($("parts"), "Fetching parts from Onshape...");
+  $("link").disabled = true;
+  studios = [];
+  picked = new Set();
+  try {
+    const r = await call("parts", {did: doc.id, wvm: doc.wvm || "w", wvmid: doc.workspace});
+    if (selected !== doc) return;  // user went back meanwhile
+    studios = r.studios.filter((s) => s.parts.length);
+    linkedParts = new Set(r.linked.map((k) => k.join("|")));
+    renderParts();
+    $("pq").focus();
+  } catch (e) {
+    $("parts").innerHTML = '<div class="msg err">Could not load parts: ' + esc(e.message) + "</div>";
+  }
+}
+
+function partKey(s, p) { return s.id + "|" + p.partId; }
+
+function renderParts() {
+  const words = $("pq").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  let html = "", total = 0;
+  studios.forEach((s, si) => {
+    const sMatch = words.every((w) => s.name.toLowerCase().includes(w));
+    const parts = s.parts.filter((p) => sMatch || words.every((w) => p.name.toLowerCase().includes(w)));
+    if (!parts.length) return;
+    total += parts.length;
+    html += '<div class="studio"><div class="studio-head"><label><input type="checkbox" class="all" data-s="' + si + '">' +
+      esc(s.name) + '</label><span class="count">' + parts.length + "</span></div>";
+    parts.forEach((p) => {
+      const k = partKey(s, p), done = linkedParts.has(k);
+      html += '<div class="part' + (done ? " done" : "") + '"><label><input type="checkbox" class="p" data-s="' + si +
+        '" value="' + esc(k) + '"' + (done ? " checked disabled" : picked.has(k) ? " checked" : "") + ">" +
+        esc(p.name) + (p.bodyType === "sheet" ? ' <span class="meta">(surface)</span>' : "") +
+        (done ? ' <span class="tag">linked</span>' : "") + "</label></div>";
+    });
+    html += "</div>";
+  });
+  $("parts").innerHTML = html || '<div class="msg">' + (studios.length ? "No parts match." : "No solid or surface parts in this document.") + "</div>";
+  $("parts-hint").textContent = "Tick the parts to bring into Fusion. Already-linked parts are refreshed with Update from Onshape.";
+  syncChecks();
+}
+
+function syncChecks() {
+  document.querySelectorAll("#parts input.all").forEach((a) => {
+    const boxes = [...document.querySelectorAll('#parts input.p[data-s="' + a.dataset.s + '"]:not(:disabled)')];
+    a.disabled = !boxes.length;
+    a.checked = boxes.length > 0 && boxes.every((b) => b.checked);
+    a.indeterminate = !a.checked && boxes.some((b) => b.checked);
+  });
+  const n = picked.size;
+  $("link").disabled = !n;
+  $("link").textContent = n ? "Link " + n + " part" + (n === 1 ? "" : "s") : "Link parts";
+}
+
+$("parts").addEventListener("change", (e) => {
+  const boxes = e.target.classList.contains("all")
+    ? [...document.querySelectorAll('#parts input.p[data-s="' + e.target.dataset.s + '"]:not(:disabled)')]
+    : [e.target];
+  for (const b of boxes) {
+    b.checked = e.target.checked;
+    if (b.checked) picked.add(b.value); else picked.delete(b.value);
+  }
+  syncChecks();
+});
+$("pq").addEventListener("input", renderParts);
+$("back").addEventListener("click", () => { show("s-docs"); renderDocs(); $("q").focus(); });
+
+$("link").addEventListener("click", async () => {
+  const parts = [];
+  studios.forEach((s) => s.parts.forEach((p) => {
+    if (picked.has(partKey(s, p))) parts.push({eid: s.id, partId: p.partId, name: p.name, studio: s.name});
+  }));
+  const n = parts.length, label = n + " part" + (n === 1 ? "" : "s");
+  setBusy(true);
+  try {
+    setStatus("Exporting " + label + " from Onshape...", "busy");
+    await call("link", {doc: {did: selected.id, wvm: selected.wvm || "w", wvmid: selected.workspace, name: selected.name}, parts});
+    setStatus("Adding " + label + " to Fusion...", "busy");
+    const done = new Promise((resolve) => (onLinked = resolve));
+    await call("import");
+    const r = await done;
+    if (r.error) throw new Error(r.error);
+    setStatus("Linked " + label + ".", "ok");
+    setTimeout(() => call("close").catch(() => {}), 1200);
+  } catch (e) {
+    setStatus(e.message, "err");
+    setBusy(false);
+  }
+});
+
+function setBusy(on) {
+  $("link").disabled = on || !picked.size;
+  $("back").disabled = on;
+  $("parts").style.pointerEvents = on ? "none" : "";
+  $("parts").style.opacity = on ? "0.6" : "";
+}
+
+for (const id of ["cancel1", "cancel2"]) $(id).addEventListener("click", () => call("close").catch(() => {}));
+
+// ---- start -----------------------------------------------------------------
+async function start() {
+  show("s-docs");
+  $("q").value = "";
+  selected = null;
+  all = null;
+  loadingAll = null;
+  loading($("docs"), "Loading your recent Onshape documents...");
+  $("docs-hint").textContent = "";
+  $("next").disabled = true;
+  try {
+    const since = new Date(Date.now() - RECENT_DAYS * 864e5).toISOString();
+    const r = await call("recentDocs", {since});
+    recent = r.docs.filter((d) => d.modifiedAt >= since);
+    linkedDocs = r.linkedDocs || [];
+    renderDocs();
+  } catch (e) {
+    $("docs").innerHTML = '<div class="msg err">' + esc(e.message) + "</div>";
+  }
+  $("q").focus();
+}
+
+fusionReady().then(start);
+</script>
+</body>
+</html>

@@ -1,0 +1,288 @@
+"""Minimal Onshape REST client used by the OnshapeLink Fusion add-in.
+
+Pure standard library so it runs inside Fusion's bundled Python and from a
+normal terminal (see tools/check_onshape.py).
+"""
+
+import base64
+import json
+import os
+import re
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API_VERSION = "v6"
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".onshape_fusion")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+LOG_PATH = os.path.join(CONFIG_DIR, "onshapelink.log")
+
+
+def log(msg):
+    """Append a timestamped line to the log (kept under ~1 MB)."""
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 1_000_000:
+            os.replace(LOG_PATH, LOG_PATH + ".old")
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+_URL_RE = re.compile(
+    r"https?://(?P<host>[^/]+)/documents/(?P<did>[0-9a-f]{24})/"
+    r"(?P<wvm>[wvm])/(?P<wvmid>[0-9a-f]{24})(?:/e/(?P<eid>[0-9a-f]{24}))?"
+)
+
+
+class OnshapeError(Exception):
+    pass
+
+
+def sat_mm_per_unit(path):
+    """Millimetres per model unit from an ACIS .sat header (1.0 if unreadable).
+
+    The header's third record is "<mm per unit> <resabs> <resnor>"; it ends
+    before the first entity record ("-0 body ..." or "body ...").
+    """
+    tokens = []
+    with open(path, encoding="latin-1") as f:
+        for i, line in enumerate(f):
+            if i > 0 and re.match(r"\s*(-?\d+\s+)?body\b", line):
+                break
+            tokens += line.split()
+            if i > 10:
+                break
+    try:
+        mm = float(tokens[-3])
+        float(tokens[-2]), float(tokens[-1])
+    except (IndexError, ValueError):
+        return 1.0
+    return mm if 1e-6 < mm < 1e6 else 1.0
+
+
+def parse_document_url(url):
+    """Return dict(host, did, wvm, wvmid, eid) from an Onshape URL."""
+    m = _URL_RE.search(url.strip())
+    if not m:
+        raise OnshapeError("Not an Onshape document URL:\n" + url)
+    return m.groupdict()
+
+
+def load_config():
+    if not os.path.exists(CONFIG_PATH):
+        raise OnshapeError(
+            "No Onshape API keys found.\nCreate %s with:\n"
+            '{"access_key": "...", "secret_key": "..."}' % CONFIG_PATH
+        )
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        text = f.read()
+    # TextEdit and friends turn " into curly quotes; accept those.
+    for bad in ("“", "”", "„", "‟"):
+        text = text.replace(bad, '"')
+    try:
+        cfg = json.loads(text)
+    except ValueError as e:
+        raise OnshapeError("%s is not valid JSON (%s).\nIt should look like:\n"
+                           '{"access_key": "...", "secret_key": "..."}' % (CONFIG_PATH, e))
+    if not cfg.get("access_key") or not cfg.get("secret_key"):
+        raise OnshapeError("access_key / secret_key missing in " + CONFIG_PATH)
+    return cfg
+
+
+def _ssl_context():
+    ctx = ssl.create_default_context()
+    try:  # Fusion's Python sometimes lacks system certs; certifi fixes that.
+        import certifi  # type: ignore
+
+        ctx.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
+class OnshapeClient:
+    def __init__(self, access_key, secret_key, host="cad.onshape.com"):
+        token = base64.b64encode(("%s:%s" % (access_key, secret_key)).encode()).decode()
+        self._auth = "Basic " + token
+        self.base = "https://" + host
+        self._ctx = _ssl_context()
+
+    @classmethod
+    def from_config(cls, host="cad.onshape.com"):
+        cfg = load_config()
+        return cls(cfg["access_key"], cfg["secret_key"], cfg.get("host", host))
+
+    # ---- low level -------------------------------------------------------
+    def _request(self, method, path, query=None, body=None, raw=False, timeout=120):
+        url = self.base + "/api/%s%s" % (API_VERSION, path)
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", self._auth)
+        req.add_header("Accept", "application/octet-stream" if raw else "application/json")
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(req, context=self._ctx, timeout=timeout) as resp:
+                payload = resp.read()
+            log("%s %s -> %d, %d bytes, %.2fs" % (method, path, resp.status, len(payload),
+                                                   time.time() - t0))
+        except urllib.error.HTTPError as e:
+            log("%s %s -> HTTP %d, %.2fs" % (method, path, e.code, time.time() - t0))
+            detail = e.read().decode(errors="replace")[:500]
+            if e.code in (401, 403):
+                raise OnshapeError(
+                    "Onshape refused access (%d). Check your API keys and that they "
+                    "can read this document.\n%s" % (e.code, detail)
+                )
+            raise OnshapeError("Onshape %s %s failed (%d): %s" % (method, path, e.code, detail))
+        except urllib.error.URLError as e:
+            log("%s %s -> %s, %.2fs" % (method, path, e.reason, time.time() - t0))
+            raise OnshapeError("Could not reach Onshape: %s" % e.reason)
+        return payload if raw else json.loads(payload or b"null")
+
+    # ---- documents / parts ----------------------------------------------
+    def documents(self, max_docs=500, newer_than=None):
+        """Your documents, most recently modified first.
+
+        newer_than: ISO date string; stop once documents get older than it.
+        [{id, name, modifiedAt, workspace, owner}]
+        """
+        out, offset = [], 0
+        while len(out) < max_docs:
+            r = self._request("GET", "/documents", {
+                "sortColumn": "modifiedAt", "sortOrder": "desc",
+                "offset": offset, "limit": 20,
+            })
+            items = r.get("items") or []
+            for d in items:
+                ws = (d.get("defaultWorkspace") or {}).get("id")
+                if not ws:
+                    continue
+                out.append({
+                    "id": d["id"], "name": d.get("name") or d["id"],
+                    "modifiedAt": d.get("modifiedAt") or "",
+                    "workspace": ws,
+                    "owner": (d.get("owner") or {}).get("name", ""),
+                })
+            if not items or not r.get("next"):
+                break
+            if newer_than and out and out[-1]["modifiedAt"] < newer_than:
+                break
+            offset += len(items)
+        return out
+
+    def part_studios(self, did, wvm, wvmid):
+        """[{id, name}] for every Part Studio tab in the document."""
+        els = self._request(
+            "GET", "/documents/d/%s/%s/%s/elements" % (did, wvm, wvmid),
+            {"elementType": "PARTSTUDIO"},
+        )
+        return [{"id": e["id"], "name": e["name"]} for e in els]
+
+    def all_parts(self, did, wvm, wvmid):
+        """{(eid, partId): {partId, name, bodyType}} for every usable part in the document.
+
+        One request for the whole document. Skips meshes, wires, composite
+        parts and sheet-metal flat patterns, none of which are useful for CAM.
+        """
+        ps = self._request("GET", "/parts/d/%s/%s/%s" % (did, wvm, wvmid),
+                           {"withThumbnails": "false"})
+        return self._usable_parts(ps)
+
+    def studio_parts(self, did, wvm, wvmid, eid):
+        """Like all_parts, for one Part Studio. A deleted Part Studio gives {}."""
+        try:
+            ps = self._request("GET", "/parts/d/%s/%s/%s/e/%s" % (did, wvm, wvmid, eid),
+                               {"withThumbnails": "false"})
+        except OnshapeError as e:
+            if "(404)" in str(e) or "Invalid element id" in str(e):
+                return {}  # the Part Studio was deleted
+            raise
+        return self._usable_parts(ps, eid)
+
+    def _usable_parts(self, ps, eid=None):
+        out = {}
+        for p in ps:
+            body_type = (p.get("bodyType") or "solid").lower()
+            if body_type not in ("solid", "sheet") or p.get("isMesh") or p.get("isFlattenedBody"):
+                continue
+            out[(p.get("elementId") or eid, p["partId"])] = {
+                "partId": p["partId"], "name": p.get("name") or p["partId"],
+                "bodyType": body_type}
+        return out
+
+    def list_all(self, did, wvm, wvmid):
+        """[{id, name, parts:[...]}] for every Part Studio, in tab order."""
+        parts = self.all_parts(did, wvm, wvmid)
+        result = []
+        for ps in self.part_studios(did, wvm, wvmid):
+            ps["parts"] = [p for (eid, _), p in parts.items() if eid == ps["id"]]
+            result.append(ps)
+        return result
+
+    # ---- export -----------------------------------------------------------
+    def start_export(self, did, wvm, wvmid, eid, part_id, fmt="ACIS"):
+        body = {
+            "formatName": fmt,
+            "partIds": part_id,
+            "storeInDocument": False,
+            "flattenAssemblies": False,
+            "yAxisIsUp": False,
+        }
+        t = self._request(
+            "POST", "/partstudios/d/%s/%s/%s/e/%s/translations" % (did, wvm, wvmid, eid),
+            body=body,
+        )
+        return t["id"]
+
+    def wait_translation(self, tid, timeout=300, poll=1.0, on_wait=None):
+        """Wait for a translation and return its externalData id."""
+        deadline = time.time() + timeout
+        while True:
+            t = self._request("GET", "/translations/%s" % tid)
+            state = t.get("requestState")
+            if state == "DONE":
+                ids = t.get("resultExternalDataIds") or []
+                if not ids:
+                    raise OnshapeError("Translation finished but returned no file.")
+                return ids[0]
+            if state == "FAILED":
+                raise OnshapeError("Onshape export failed: %s" % t.get("failureReason"))
+            if time.time() > deadline:
+                raise OnshapeError("Timed out waiting for Onshape export.")
+            if on_wait:
+                on_wait()
+            time.sleep(poll)
+
+    def download_external(self, did, fid, dest_path):
+        data = self._request("GET", "/documents/d/%s/externaldata/%s" % (did, fid), raw=True)
+        with open(dest_path, "wb") as f:
+            f.write(data)
+        return dest_path
+
+    def export_parts(self, did, wvm, wvmid, items, dest_dir, on_wait=None, fmt="ACIS"):
+        """Export each item ({eid, partId}) to its own file (ACIS .sat by default).
+
+        Fusion can read ACIS straight into temporary bodies, which STEP cannot.
+        All translations are started first and then awaited, so several
+        parts export in parallel on Onshape's side. Returns {(eid, partId): path}.
+        """
+        ext = {"ACIS": ".sat", "STEP": ".step"}.get(fmt, "." + fmt.lower())
+        os.makedirs(dest_dir, exist_ok=True)
+        started = {}
+        for it in items:
+            started[(it["eid"], it["partId"])] = self.start_export(
+                did, wvm, wvmid, it["eid"], it["partId"], fmt)
+        paths = {}
+        for i, (key, tid) in enumerate(started.items()):
+            fid = self.wait_translation(tid, on_wait=on_wait)
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", "%s_%s" % key)
+            paths[key] = self.download_external(
+                did, fid, os.path.join(dest_dir, "%d_%s%s" % (i, safe, ext)))
+        return paths
