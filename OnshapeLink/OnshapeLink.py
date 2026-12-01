@@ -10,6 +10,7 @@ import importlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -20,16 +21,26 @@ import adsk.fusion
 
 from . import cam_remap
 from . import onshape_client as osc
+from . import onshape_ids
+from . import devchannel  # never reloaded: it drives reloads (see devchannel.py)
 
 # Fusion re-runs this file when the add-in restarts but keeps imported
 # submodules cached, so reload the client to pick up code changes.
 importlib.reload(osc)
+importlib.reload(onshape_ids)
 importlib.reload(cam_remap)
 cam_remap.log = osc.log
+onshape_ids.log = osc.log
 
 ATTR_GROUP = "OnshapeLink"
 ATTR_DOC = "document"  # legacy (v0.1): on the Design: {host, did, wvm, wvmid}
 ATTR_LINK = "link"  # on each BaseFeature: {host, did, wvm, wvmid, eid, partId, name, studio}
+ATTR_TOPO = "topo"  # on each BaseFeature: Onshape topology (IDs) of the current geometry
+
+# How CAM selections are found again after an update; see cam_remap.MODE.
+# Prototype: Onshape IDs, with geometry matching off. Override with
+# "cam_match" in ~/.onshape_fusion/config.json ("geometry", "onshape_id", "off").
+CAM_MATCH = "onshape_id"
 DOC_KEYS = ("host", "did", "wvm", "wvmid")
 
 CMD_LINK = "OnshapeLink_Link"
@@ -142,6 +153,9 @@ def _with_design_workspace(fn):
 
 
 def _report_error(e):
+    if devchannel.finish(ok=False, error=_error_text(e) if isinstance(e, osc.OnshapeError)
+                         else traceback.format_exc()):
+        return
     if isinstance(e, osc.MissingKeys):
         _open_keys()
     elif isinstance(e, osc.OnshapeError):
@@ -278,11 +292,13 @@ class PickerMessage(adsk.core.HTMLEventHandler):
                 global _pending_link
                 tmp = tempfile.mkdtemp(prefix="onshapelink_")
                 try:
-                    paths = client.export_parts(doc["did"], doc["wvm"], doc["wvmid"], parts, tmp)
+                    paths, details = client.export_with_ids(
+                        doc["did"], doc["wvm"], doc["wvmid"], parts, tmp)
                 except Exception:
                     shutil.rmtree(tmp, ignore_errors=True)
                     raise
-                _pending_link = {"doc": doc, "parts": parts, "paths": paths, "tmp": tmp}
+                _pending_link = {"doc": doc, "parts": parts, "paths": paths, "tmp": tmp,
+                                 "details": details}
                 return {"exported": len(parts)}
             return work
         if action == "import":
@@ -408,7 +424,45 @@ def _link(job):
         bf.name = "Onshape: " + part["name"]
         _name_bodies(bf, part["name"])
         bf.attributes.add(ATTR_GROUP, ATTR_LINK, json.dumps(part))
+        _save_topology(bf, job["details"].get(key))
     return len(job["parts"])
+
+
+def _save_topology(bf, details):
+    """Remember Onshape's topology (IDs) for the geometry just imported."""
+    if details:
+        bf.attributes.add(ATTR_GROUP, ATTR_TOPO, json.dumps(details))
+
+
+def _old_maps(targets):
+    """{body key: BodyMap} for the current bodies, from the saved topology."""
+    maps = {}
+    for bf, l in targets:
+        attr = bf.attributes.itemByName(ATTR_GROUP, ATTR_TOPO)
+        if not attr:
+            osc.log("osid: %s has no saved Onshape IDs (linked before they were saved); "
+                    "its selections use geometry this time" % l["name"])
+            continue
+        details = json.loads(attr.value)
+        for i in range(bf.bodies.count):
+            maps[(_link_key(l), i)] = onshape_ids.BodyMap(bf.bodies.item(i), details)
+    return maps
+
+
+class _Timer:
+    """Logs how long each main-thread step of an update takes."""
+
+    def __init__(self, what):
+        self.what, self.t0 = what, time.time()
+        self.last, self.steps = self.t0, []
+
+    def step(self, name):
+        now = time.time()
+        self.steps.append("%s %.2fs" % (name, now - self.last))
+        self.last = now
+
+    def done(self):
+        osc.log("%s took %.2fs: %s" % (self.what, time.time() - self.t0, ", ".join(self.steps)))
 
 
 # ---------------------------------------------------------------------------
@@ -549,7 +603,7 @@ def _update_worker(jobs, clients):
     """Background thread: no Fusion API calls except fireCustomEvent."""
     global _update_result
     t0 = time.time()
-    res = {"paths": {}, "names": {}, "missing": [], "errors": [], "tmp": None}
+    res = {"paths": {}, "names": {}, "details": {}, "missing": [], "errors": [], "tmp": None}
     try:
         res["tmp"] = tempfile.mkdtemp(prefix="onshapelink_")
         for job in jobs:
@@ -566,10 +620,12 @@ def _update_worker(jobs, clients):
                 if not todo:
                     continue
                 _update_progress("Exporting %d part(s) from Onshape..." % len(todo))
-                paths = client.export_parts(doc["did"], doc["wvm"], doc["wvmid"], todo, res["tmp"])
+                paths, details = client.export_with_ids(
+                    doc["did"], doc["wvm"], doc["wvmid"], todo, res["tmp"])
                 for l in todo:
                     k = (l["eid"], l["partId"])
                     res["paths"][_link_key(l)] = paths[k]
+                    res["details"][_link_key(l)] = details.get(k)
                     res["names"][_link_key(l)] = current[k]["name"]
             except Exception as e:
                 osc.log("update export failed: %s" % _error_text(e))
@@ -637,25 +693,39 @@ def _apply_update(res):
     design = _design()
     targets = [(bf, l) for bf, l in _links(design) if _link_key(l) in res["paths"]]
 
+    try:
+        cam_remap.MODE = osc.load_config().get("cam_match", CAM_MATCH)
+    except Exception:
+        cam_remap.MODE = CAM_MATCH
+    osc.log("update: CAM matching mode is '%s'" % cam_remap.MODE)
+    timer = _Timer("update on the main thread")
+    maps = _old_maps(targets) if cam_remap.MODE == "onshape_id" else {}
+
     # Remember what CAM selections point at before the geometry is replaced.
     body_keys = []
     for bf, l in targets:
         for i in range(bf.bodies.count):
             body_keys.append((bf.bodies.item(i), (_link_key(l), i)))
     try:
-        snap = cam_remap.snapshot(design, body_keys)
+        snap = cam_remap.snapshot(design, body_keys, maps)
     except Exception:
         osc.log("CAM snapshot failed: " + traceback.format_exc())
         snap = []
+    timer.step("snapshot")
 
     updated, failed = [], []
     for bf, l in targets:
         k = _link_key(l)
         try:
-            _swap_bodies(bf, _bodies_from_file(res["paths"][k], l["name"]))
+            bodies = _bodies_from_file(res["paths"][k], l["name"])
+            timer.step("read file")
+            _swap_bodies(bf, bodies)
+            timer.step("swap")
             l["name"] = res["names"].get(k, l["name"])
             bf.attributes.add(ATTR_GROUP, ATTR_LINK, json.dumps(l))
             _name_bodies(bf, l["name"])
+            _save_topology(bf, res["details"].get(k))
+            timer.step("attributes")
             updated.append(l["name"])
         except Exception as e:
             osc.log("update %s failed: %s" % (l["name"], traceback.format_exc()))
@@ -664,16 +734,25 @@ def _apply_update(res):
     # Point the CAM selections at the matching geometry on the new bodies.
     fixed, broken = [], []
     if snap:
-        new_bodies = {}
+        cam_remap.probe(snap, "after swap")
+        timer.step("probe")
+        new_bodies, new_maps = {}, {}
         for bf, l in targets:
             for i in range(bf.bodies.count):
                 new_bodies[(_link_key(l), i)] = bf.bodies.item(i)
+                d = res["details"].get(_link_key(l))
+                if d:
+                    new_maps[(_link_key(l), i)] = onshape_ids.BodyMap(bf.bodies.item(i), d)
         try:
-            fixed, broken = cam_remap.remap(snap, new_bodies)
+            fixed, broken = cam_remap.remap(snap, new_bodies, new_maps)
         except Exception:
             osc.log("CAM remap failed: " + traceback.format_exc())
             broken = ["(could not re-link toolpath selections; see log)"]
         osc.log("CAM remap: %d fixed, %d need re-picking: %s" % (len(fixed), len(broken), broken))
+        timer.step("remap")
+        cam_remap.probe(snap, "after remap")
+        timer.step("probe")
+    timer.done()
 
     # Regenerate once this command has finished and the workspace is back:
     # a toolpath job started inside the command does not survive it.
@@ -681,7 +760,7 @@ def _apply_update(res):
     if regen:
         _app.fireCustomEvent(UPDATE_EVENT, json.dumps({"type": "regen"}))
 
-    msg = "Updated %d part(s) from Onshape." % len(updated)
+    msg = "Updated %d part(s) from Onshape. (CAM matching: %s)" % (len(updated), cam_remap.MODE)
     if res["missing"]:
         msg += "\n\nNo longer in Onshape (left unchanged):\n  " + "\n  ".join(res["missing"])
     if failed or res["errors"]:
@@ -689,11 +768,15 @@ def _apply_update(res):
     if fixed:
         msg += "\n\nToolpath selections re-linked: %d." % len(fixed)
     if broken:
-        msg += ("\n\nThese selections are on geometry that changed; re-pick them:\n  "
+        msg += ("\n\nThese selections are on geometry that changed, so they were emptied "
+                "to keep them from cutting the wrong place (Fusion shows a warning and "
+                "makes no toolpath). Re-pick them:\n  "
                 + "\n  ".join(broken))
     if regen:
         msg += "\n\nOut-of-date toolpaths will regenerate when you close this message."
-    _ui.messageBox(msg, "OnshapeLink")
+    if not devchannel.finish(ok=True, summary=msg, fixed=fixed, broken=broken,
+                             updated=updated, failed=failed + res["errors"]):
+        _ui.messageBox(msg, "OnshapeLink")
 
 
 def _swap_bodies(bf, new_bodies):
@@ -794,6 +877,11 @@ def run(context):
                     ctrl.isPromotedByDefault = True
             if not panel.controls.itemById(keys.id):
                 panel.controls.addCommand(keys)  # in the panel's dropdown
+        try:
+            dev = bool(osc.read_config().get("dev_channel"))
+        except Exception:
+            dev = False
+        devchannel.start(sys.modules[__name__], dev)
     except Exception:
         if _ui:
             _ui.messageBox("OnshapeLink failed to start:\n" + traceback.format_exc())
@@ -819,3 +907,4 @@ def stop(context):
         _handlers.clear()
     except Exception:
         pass
+    devchannel.stop()

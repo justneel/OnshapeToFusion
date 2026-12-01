@@ -12,7 +12,7 @@ Bring Onshape parts into a Fusion design, and update them in place when the mode
   - reselects the same geometry on the new body (to within 0.01 mm), and keeps each selection's settings,
   - keeps open contours running the same way, so the tool stays on the same side,
   - regenerates out-of-date toolpaths.
-- Selections on geometry that actually changed are listed for re-picking. If a contour can't be restored exactly, it is cleared rather than left cutting the wrong outline.
+- Selections on geometry that actually changed are listed for re-picking. Fusion would otherwise keep them pointing at the wrong geometry, so they are emptied: the operation then shows a "missing selections" warning and makes no toolpath until you re-pick.
 - Onshape requests run on a background thread, so Fusion stays responsive.
 - Links are saved in the Fusion design, so they still work after you close and reopen it. One design can link parts from several Onshape documents.
 

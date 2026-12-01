@@ -250,6 +250,52 @@ class OnshapeClient:
             raise
         return self._usable_parts(ps, eid)
 
+    def body_details(self, did, wvm, wvmid, eid, part_id):
+        """Onshape's topology for one part, with its stable entity IDs.
+
+        Returns {"mv": microversion, "faces": [...], "edges": [...], "vertices": [...]}
+        with lengths in cm and areas in cm^2 (Fusion's units):
+          face:   {"id", "type", "area", "lo", "hi" (box), "edges": [edge ids]}
+          edge:   {"id", "type", "len", "s", "m", "e"}  (start, mid, end points)
+                  lines also "o", "d" (origin, direction); circles "o", "n", "r"
+                  (origin, normal, radius)
+          vertex: {"id", "p"}
+        """
+        r = self._request("GET", "/parts/d/%s/%s/%s/e/%s/partid/%s/bodydetails"
+                          % (did, wvm, wvmid, eid, urllib.parse.quote(part_id, safe="")))
+
+        def pt(v):
+            return [round(100.0 * v[k], 7) for k in ("x", "y", "z")]  # m -> cm
+
+        def vec(v):
+            return [v[k] for k in ("x", "y", "z")]
+
+        out = {"mv": (r.get("microversionId") or {}).get("theId"),
+               "faces": [], "edges": [], "vertices": []}
+        for b in r.get("bodies") or []:
+            for f in b.get("faces") or []:
+                edges = [c["edgeId"] for lp in f.get("loops") or [] for c in lp.get("coedges") or []]
+                box = f.get("box") or {}
+                out["faces"].append({"id": f["id"], "type": (f.get("surface") or {}).get("type"),
+                                     "area": f.get("area", 0.0) * 1e4, "edges": edges,
+                                     "lo": pt(box["minCorner"]) if box else None,
+                                     "hi": pt(box["maxCorner"]) if box else None})
+            for e in b.get("edges") or []:
+                g = e.get("geometry") or {}
+                if "startPoint" not in g:
+                    continue
+                c = e.get("curve") or {}
+                d = {"id": e["id"], "type": c.get("type"), "len": g.get("length", 0.0) * 100.0,
+                     "s": pt(g["startPoint"]), "m": pt(g["midPoint"]), "e": pt(g["endPoint"])}
+                if c.get("type") == "LINE":
+                    d.update(o=pt(c["origin"]), d=vec(c["direction"]))
+                elif c.get("type") == "CIRCLE":
+                    d.update(o=pt(c["origin"]), n=vec(c["normal"]), r=100.0 * c["radius"])
+                out["edges"].append(d)
+            for v in b.get("vertices") or []:
+                out["vertices"].append({"id": v["id"], "p": pt(v["point"])})
+        return out
+
     def _usable_parts(self, ps, eid=None):
         out = {}
         for p in ps:
@@ -330,3 +376,27 @@ class OnshapeClient:
             paths[key] = self.download_external(
                 did, fid, os.path.join(dest_dir, "%d_%s%s" % (i, safe, ext)))
         return paths
+
+    def export_with_ids(self, did, wvm, wvmid, items, dest_dir, on_wait=None):
+        """export_parts() plus body_details() for each item.
+
+        The export can't be pinned to a microversion, so read the microversion
+        before and after: if they differ, Onshape changed during the export and
+        the IDs may not match the exported geometry (logged, not fatal).
+        Returns (paths, {(eid, partId): details}).
+        """
+        first = items[0]
+        mv0 = self.body_details(did, wvm, wvmid, first["eid"], first["partId"])["mv"]
+        paths = self.export_parts(did, wvm, wvmid, items, dest_dir, on_wait)
+        details = {}
+        for it in items:
+            key = (it["eid"], it["partId"])
+            details[key] = self.body_details(did, wvm, wvmid, it["eid"], it["partId"])
+            d = details[key]
+            log("osid: %s has %d faces, %d edges, %d vertices (microversion %s)"
+                % (it.get("name", key), len(d["faces"]), len(d["edges"]), len(d["vertices"]),
+                   d["mv"]))
+            if d["mv"] != mv0:
+                log("osid: WARNING Onshape changed during the export (%s -> %s); "
+                    "IDs may not match the geometry" % (mv0, d["mv"]))
+        return paths, details

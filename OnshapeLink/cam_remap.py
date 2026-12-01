@@ -14,7 +14,16 @@ import adsk.cam
 import adsk.core
 import adsk.fusion
 
+from . import onshape_ids
+
 TOL = 1e-3  # cm (0.01 mm)
+
+# How selections are found again after an update (set by the add-in):
+#   "geometry"   - same geometry on the new body (to within TOL)
+#   "onshape_id" - same Onshape entity ID (prototype); entities without an ID
+#                  fall back to geometry
+#   "off"        - do nothing, to see what Fusion keeps on its own
+MODE = "geometry"
 
 # Writable settings on the selection classes (open/closed, direction,
 # extensions, loop and side choices, ...). They are reset when the model
@@ -171,8 +180,12 @@ def _owners(cam):
     return out
 
 
+_maps = {}  # body key -> onshape_ids.BodyMap of the old bodies (onshape_id mode)
+
+
 def _ref(ent, body_keys):
-    """How to find ent again: ("keep", ent) or ("remap", body_key, occ, sig)."""
+    """How to find ent again: ("keep", ent), ("remap", body_key, occ, sig) or
+    ("remap_id", body_key, occ, sig, (kind, osid, frac))."""
     native = getattr(ent, "nativeObject", None) or ent
     occ = getattr(ent, "assemblyContext", None)
     body = getattr(native, "body", None)
@@ -180,19 +193,28 @@ def _ref(ent, body_keys):
         key = next((k for b, k in body_keys if b == body), None)
         if key is not None:
             sig = signature(native)
+            bm = _maps.get(key) if MODE == "onshape_id" else None
+            osid = bm.ref(native) if bm else None
+            if osid:
+                return ("remap_id", key, occ, sig, osid)
             if sig:
+                if MODE == "onshape_id":
+                    log("osid: %s has no Onshape ID; using geometry" % sig["kind"])
                 return ("remap", key, occ, sig)
             return ("lost",)
     return ("keep", ent)
 
 
-def snapshot(design, body_keys):
+def snapshot(design, body_keys, maps=None):
     """Record CAM selections that touch the given bodies.
 
     body_keys: [(BRepBody, key)] for the (native) bodies about to be updated.
     Bodies are compared with ==; entity tokens are not stable enough.
+    maps: {key: onshape_ids.BodyMap} for the old bodies, used in onshape_id mode.
     Returns a list of entries to pass to remap() after the update.
     """
+    _maps.clear()
+    _maps.update(maps or {})
     cam = _cam(design)
     if not cam:
         return []
@@ -249,11 +271,14 @@ def snapshot(design, body_keys):
 
 def _where(r):
     """Short description of a recorded reference for the log."""
-    if r[0] != "remap":
+    if r[0] not in ("remap", "remap_id"):
         return r[0]
     sig = r[3]
     p = sig.get("mid") or sig.get("c") or sig.get("p")
-    return "%s(%.1f,%.1f,%.1f)" % ((sig["kind"],) + tuple(10 * v for v in p))  # mm
+    out = "%s(%.1f,%.1f,%.1f)" % ((sig["kind"],) + tuple(10 * v for v in p))  # mm
+    if r[0] == "remap_id":
+        out += "#%s" % r[4][1] + ("@%.2f" % r[4][2] if r[4][2] is not None else "")
+    return out
 
 
 _CREATE = {
@@ -325,17 +350,41 @@ def _apply_contours(p, entry, groups, resolved, label):
         if len(counts) == len(wanted) and all(0 < c <= w for c, w in zip(counts, wanted)):
             _fix_direction(p, entry, label)
             return strategy
-    # Nothing worked: leave it empty rather than machining the wrong outline.
-    try:
-        val = adsk.cam.CadContours2dParameterValue.cast(p.value)
-        cs = val.getCurveSelections()
-        cs.clear()
-        val.applyCurveSelections(cs)
-        log("CAM %s: no strategy worked; selection cleared" % label)
-    except Exception as e:
-        log("CAM %s: could not clear selection: %s" % (label, e))
+    log("CAM %s: no strategy worked" % label)
     return None
 
+
+def _disable(entry, label):
+    """Empty a selection that could not be re-linked.
+
+    After the swap Fusion keeps such references alive but on the wrong
+    geometry, so leaving them would cut the wrong place. An empty contour
+    selection is refused, so contours get one selection with no geometry:
+    Fusion then makes no toolpath and flags the operation ("missing
+    selections to machine"). The operation itself is left as it was.
+    Returns a short note for the summary.
+    """
+    try:
+        p = entry["owner"].parameters.itemByName(entry["param"])
+        if entry["kind"] == "contours":
+            val = adsk.cam.CadContours2dParameterValue.cast(p.value)
+            cs = val.getCurveSelections()
+            cs.clear()
+            kind = (entry["types"] or [None])[0]
+            getattr(cs, _CREATE.get(kind, "createNewChainSelection"))()
+            val.applyCurveSelections(cs)
+            after = adsk.cam.CadContours2dParameterValue.cast(p.value).getCurveSelections()
+            left = sum(len(_typed(after.item(j)).inputGeometry or []) for j in range(after.count))
+        else:
+            adsk.cam.CadObjectParameterValue.cast(p.value).value = []
+            left = len(adsk.cam.CadObjectParameterValue.cast(p.value).value or [])
+        if left == 0:
+            log("CAM %s: selection emptied" % label)
+            return "selection emptied"
+        log("CAM %s: emptying left %d entities" % (label, left))
+    except Exception as e:
+        log("CAM %s: could not empty selection: %s" % (label, e))
+    return "could NOT be emptied: check it before machining"
 
 def _fmt_dir(d):
     if not d:
@@ -367,6 +416,9 @@ def _fix_direction(p, entry, label):
             % (label, j, getattr(sel, "isReverted", "?"), _fmt_dir(_path_ends(sel))))
 
 
+_new_maps = {}  # body key -> onshape_ids.BodyMap of the new bodies
+
+
 def _resolve(refs, new_bodies):
     """Entities for recorded references, or None if any is not found."""
     out = []
@@ -376,9 +428,19 @@ def _resolve(refs, new_bodies):
             continue
         if r[0] == "lost":
             return None
-        _, key, occ, sig = r
+        key, occ, sig = r[1], r[2], r[3]
         body = new_bodies.get(key)
-        ent = _find(sig, body) if body else None
+        if r[0] == "remap_id":
+            bm = _new_maps.get(key)
+            ent = bm.find(r[4]) if bm else None
+            if ent is None:
+                log("osid: %s not on the new body" % _where(r))
+                return None
+            now = signature(ent)
+            log("osid: %s found; geometry %s" % (_where(r), "unchanged" if matches(sig, now)
+                                                else "CHANGED (now %s)" % _where(("remap", key, occ, now))))
+        else:
+            ent = _find(sig, body) if body else None
         if ent is None:
             return None
         out.append(ent.createForAssemblyContext(occ) if occ else ent)
@@ -393,34 +455,70 @@ def _dedupe(ents):
     return out
 
 
-def remap(entries, new_bodies):
+def remap(entries, new_bodies, new_maps=None):
     """Set recorded selections again on the updated bodies.
 
     new_bodies: {key: BRepBody} (native result bodies after the update).
     Returns (fixed, broken): lists of "Operation (parameter)" labels.
     """
     fixed, broken = [], []
+    _new_maps.clear()
+    _new_maps.update(new_maps or {})
+    if MODE == "off":
+        log("CAM remap is off; leaving selections as Fusion left them")
+        return fixed, broken
+    for entry in entries:
+        label = "%s (%s)" % (entry["owner"].name, entry["param"])
+        ok = False
+        try:
+            groups = [_resolve(g, new_bodies) for g in entry["groups"]]
+            if all(g is not None for g in groups):
+                p = entry["owner"].parameters.itemByName(entry["param"])
+                if entry["kind"] == "contours":
+                    resolved = [_resolve(g, new_bodies) if g else None for g in entry["resolved"]]
+                    strategy = _apply_contours(p, entry, groups, resolved, label)
+                    if strategy:
+                        log("CAM %s: re-linked using '%s'" % (label, strategy))
+                        ok = True
+                else:
+                    adsk.cam.CadObjectParameterValue.cast(p.value).value = groups[0]
+                    ok = True
+        except Exception as e:
+            log("CAM %s: re-link failed: %s" % (label, e))
+        if ok:
+            fixed.append(label)
+        else:
+            broken.append("%s: %s" % (label, _disable(entry, label)))
+    return fixed, broken
+
+
+def probe(entries, when):
+    """Log whether each recorded selection still points at live geometry,
+    without changing anything: shows what Fusion kept on its own."""
     for entry in entries:
         label = "%s (%s)" % (entry["owner"].name, entry["param"])
         try:
-            groups = [_resolve(g, new_bodies) for g in entry["groups"]]
-            if any(g is None for g in groups):
-                broken.append(label)
-                continue
             p = entry["owner"].parameters.itemByName(entry["param"])
             if entry["kind"] == "contours":
-                resolved = [_resolve(g, new_bodies) if g else None for g in entry["resolved"]]
-                strategy = _apply_contours(p, entry, groups, resolved, label)
-                if not strategy:
-                    broken.append(label)
-                    continue
-                log("CAM %s: re-linked using '%s'" % (label, strategy))
+                cs = adsk.cam.CadContours2dParameterValue.cast(p.value).getCurveSelections()
+                ents = [e for j in range(cs.count) for e in (_typed(cs.item(j)).inputGeometry or [])]
             else:
-                adsk.cam.CadObjectParameterValue.cast(p.value).value = groups[0]
-            fixed.append(label)
+                ents = list(adsk.cam.CadObjectParameterValue.cast(p.value).value or [])
+            live = [e for e in ents if e is not None and e.isValid]
+            before = [r[3] for g in entry["groups"] for r in g if r[0] in ("remap", "remap_id")]
+            same, moved = 0, []
+            for e in live:
+                sig = signature(getattr(e, "nativeObject", None) or e)
+                if sig and any(matches(b, sig) for b in before):
+                    same += 1
+                elif sig:
+                    moved.append(_where(("remap", None, None, sig)))
+            log("CAM probe %s: %s: %d references (had %d), %d live, %d on the same geometry "
+                "as before%s" % (when, label, len(ents), sum(len(g) for g in entry["groups"]),
+                                len(live), same,
+                                ("; elsewhere: %s" % moved[:6]) if moved else ""))
         except Exception as e:
-            broken.append("%s: %s" % (label, e))
-    return fixed, broken
+            log("CAM probe %s: %s: %s" % (when, label, e))
 
 
 _future = None  # keep the GenerateToolpathFuture alive while Fusion works
