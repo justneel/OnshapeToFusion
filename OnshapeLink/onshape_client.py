@@ -71,12 +71,26 @@ def parse_document_url(url):
     return m.groupdict()
 
 
-def load_config():
+KEYS_HINT = "Add them with ONSHAPE > Onshape API Keys in the toolbar."
+
+
+class MissingKeys(OnshapeError):
+    pass
+
+
+def _private(path):
+    """Make the file readable by this user only (no-op where unsupported)."""
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def read_config():
+    """The config dict ({} if there is no file yet). Does not require keys."""
     if not os.path.exists(CONFIG_PATH):
-        raise OnshapeError(
-            "No Onshape API keys found.\nCreate %s with:\n"
-            '{"access_key": "...", "secret_key": "..."}' % CONFIG_PATH
-        )
+        return {}
+    _private(CONFIG_PATH)  # older versions wrote it world-readable
     with open(CONFIG_PATH, encoding="utf-8") as f:
         text = f.read()
     # TextEdit and friends turn " into curly quotes; accept those.
@@ -85,11 +99,32 @@ def load_config():
     try:
         cfg = json.loads(text)
     except ValueError as e:
-        raise OnshapeError("%s is not valid JSON (%s).\nIt should look like:\n"
-                           '{"access_key": "...", "secret_key": "..."}' % (CONFIG_PATH, e))
+        raise OnshapeError("%s is not valid JSON (%s).\n%s" % (CONFIG_PATH, e, KEYS_HINT))
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def load_config():
+    """The config dict; raises MissingKeys if the API keys are not set."""
+    cfg = read_config()
     if not cfg.get("access_key") or not cfg.get("secret_key"):
-        raise OnshapeError("access_key / secret_key missing in " + CONFIG_PATH)
+        raise MissingKeys("No Onshape API keys set.\n" + KEYS_HINT)
     return cfg
+
+
+def save_keys(access_key, secret_key):
+    """Store the API keys, keeping any other settings in the file."""
+    try:
+        cfg = read_config()
+    except OnshapeError:
+        cfg = {}  # unreadable file: replace it
+    cfg["access_key"], cfg["secret_key"] = access_key.strip(), secret_key.strip()
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    _private(tmp)
+    os.replace(tmp, CONFIG_PATH)
 
 
 def _ssl_context():
@@ -137,14 +172,23 @@ class OnshapeClient:
             detail = e.read().decode(errors="replace")[:500]
             if e.code in (401, 403):
                 raise OnshapeError(
-                    "Onshape refused access (%d). Check your API keys and that they "
-                    "can read this document.\n%s" % (e.code, detail)
+                    "Onshape refused access (%d). Check your API keys (ONSHAPE > "
+                    "Onshape API Keys) and that they can read this document.\n%s"
+                    % (e.code, detail)
                 )
             raise OnshapeError("Onshape %s %s failed (%d): %s" % (method, path, e.code, detail))
         except urllib.error.URLError as e:
             log("%s %s -> %s, %.2fs" % (method, path, e.reason, time.time() - t0))
             raise OnshapeError("Could not reach Onshape: %s" % e.reason)
         return payload if raw else json.loads(payload or b"null")
+
+    def whoami(self, timeout=20):
+        """Name of the Onshape user these keys belong to (checks the keys)."""
+        # Bad keys get an empty 200 here rather than a 401.
+        r = self._request("GET", "/users/sessioninfo", timeout=timeout)
+        if not isinstance(r, dict) or not r.get("id"):
+            raise OnshapeError("Onshape did not accept these API keys.")
+        return r.get("name") or r.get("email") or r["id"]
 
     # ---- documents / parts ----------------------------------------------
     def documents(self, max_docs=500, newer_than=None):

@@ -39,6 +39,8 @@ PALETTE_ID = "OnshapeLink_Picker"
 REPLY_EVENT = "OnshapeLink_Reply"  # custom event: background thread -> main thread
 UPDATE_EVENT = "OnshapeLink_Update_Progress"
 CMD_APPLY_UPDATE = "OnshapeLink_ApplyUpdate"  # hidden; swaps geometry after export
+CMD_KEYS = "OnshapeLink_Keys"  # dialog to enter the Onshape API keys
+KEYS_URL = "https://dev-portal.onshape.com/keys"
 PANEL_ID = "OnshapeLink_Panel"
 DESIGN_WS = "FusionSolidEnvironment"
 CAM_WS = "CAMEnvironment"
@@ -140,7 +142,9 @@ def _with_design_workspace(fn):
 
 
 def _report_error(e):
-    if isinstance(e, osc.OnshapeError):
+    if isinstance(e, osc.MissingKeys):
+        _open_keys()
+    elif isinstance(e, osc.OnshapeError):
         _ui.messageBox(str(e), "OnshapeLink")
     else:
         _ui.messageBox("OnshapeLink failed:\n" + traceback.format_exc(), "OnshapeLink")
@@ -338,7 +342,11 @@ class LinkOpen(adsk.core.CommandEventHandler):
     def notify(self, args):
         try:
             _design()
-            osc.load_config()
+            try:
+                osc.load_config()
+            except osc.MissingKeys:
+                _open_keys(then_link=True)
+                return
             _show_picker()
         except Exception as e:
             _report_error(e)
@@ -401,6 +409,83 @@ def _link(job):
         _name_bodies(bf, part["name"])
         bf.attributes.add(ATTR_GROUP, ATTR_LINK, json.dumps(part))
     return len(job["parts"])
+
+
+# ---------------------------------------------------------------------------
+# API keys dialog: stores the keys in ~/.onshape_fusion/config.json
+# ---------------------------------------------------------------------------
+_link_after_keys = False  # reopen the picker once keys are saved
+
+
+def _open_keys(then_link=False):
+    global _link_after_keys
+    _link_after_keys = then_link
+    _ui.commandDefinitions.itemById(CMD_KEYS).execute()
+
+
+class KeysCreated(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args):
+        try:
+            cmd = args.command
+            cmd.okButtonText = "Save"
+            try:
+                cfg = osc.read_config()
+            except osc.OnshapeError:
+                cfg = {}
+            inputs = cmd.commandInputs
+            inputs.addTextBoxCommandInput(
+                "keys_help", "",
+                'Create an API key with <b>Read</b> permission at '
+                '<a href="%s">%s</a>, then paste both parts here. '
+                'They are saved for your user account only.' % (KEYS_URL, KEYS_URL),
+                3, True)
+            inputs.addStringValueInput("access_key", "Access key", cfg.get("access_key", ""))
+            secret = inputs.addStringValueInput("secret_key", "Secret key",
+                                                cfg.get("secret_key", ""))
+            secret.isPassword = True
+            for h, event in ((KeysValidate(), cmd.validateInputs), (KeysExecute(), cmd.execute)):
+                event.add(h)
+                _handlers.append(h)
+        except Exception as e:
+            _report_error(e)
+
+
+def _key_inputs(inputs):
+    return tuple(adsk.core.StringValueCommandInput.cast(inputs.itemById(i)).value.strip()
+                 for i in ("access_key", "secret_key"))
+
+
+class KeysValidate(adsk.core.ValidateInputsEventHandler):
+    def notify(self, args):
+        args.areInputsValid = all(_key_inputs(args.inputs))
+
+
+class KeysExecute(adsk.core.CommandEventHandler):
+    def notify(self, args):
+        global _link_after_keys
+        link, _link_after_keys = _link_after_keys, False
+        try:
+            access, secret = _key_inputs(args.command.commandInputs)
+            try:
+                who = osc.OnshapeClient(access, secret).whoami(timeout=15)
+                msg = "Onshape API keys saved. Connected as %s." % who
+            except osc.OnshapeError as e:
+                osc.log("API key check failed: %s" % e)
+                answer = _ui.messageBox(
+                    "These keys did not work:\n%s\n\nSave them anyway?" % e, "OnshapeLink",
+                    adsk.core.MessageBoxButtonTypes.YesNoButtonType,
+                    adsk.core.MessageBoxIconTypes.WarningIconType)
+                if answer != adsk.core.DialogResults.DialogYes:
+                    return
+                link, msg = False, None
+            osc.save_keys(access, secret)
+            osc.log("API keys saved")
+            if link:
+                _show_picker()
+            elif msg:
+                _ui.messageBox(msg, "OnshapeLink")
+        except Exception as e:
+            _report_error(e)
 
 
 # ---------------------------------------------------------------------------
@@ -683,6 +768,8 @@ def run(context):
                     "Re-fetch all linked Onshape parts and update them in place, "
                     "keeping your CAM setups.", UpdateCreated, "update"),
         ]
+        keys = _define(CMD_KEYS, "Onshape API Keys",
+                       "Enter or change the Onshape API keys this add-in uses.", KeysCreated)
         _define(CMD_DO_LINK, "Import Onshape Parts", "Imports the parts picked in the panel.",
                 DoLinkCreated)
         _define(CMD_APPLY_UPDATE, "Apply Onshape Update", "Swaps in updated Onshape geometry.",
@@ -705,6 +792,8 @@ def run(context):
                     ctrl = panel.controls.addCommand(cd)
                     ctrl.isPromoted = True
                     ctrl.isPromotedByDefault = True
+            if not panel.controls.itemById(keys.id):
+                panel.controls.addCommand(keys)  # in the panel's dropdown
     except Exception:
         if _ui:
             _ui.messageBox("OnshapeLink failed to start:\n" + traceback.format_exc())
@@ -718,7 +807,7 @@ def stop(context):
             panel = tab.toolbarPanels.itemById(_panel_id(tab))
             if panel:
                 panel.deleteMe()
-        for cid in (CMD_LINK, CMD_UPDATE, CMD_DO_LINK, CMD_APPLY_UPDATE):
+        for cid in (CMD_LINK, CMD_UPDATE, CMD_DO_LINK, CMD_APPLY_UPDATE, CMD_KEYS):
             cd = _ui.commandDefinitions.itemById(cid)
             if cd:
                 cd.deleteMe()

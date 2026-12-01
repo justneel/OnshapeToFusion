@@ -18,16 +18,13 @@ Bring Onshape parts into a Fusion design, and update them in place when the mode
 
 ## Setup
 
-1. **Onshape API keys:** go to https://dev-portal.onshape.com/keys, create a key with **Read** permission, then create `~/.onshape_fusion/config.json`:
-   ```json
-   { "access_key": "...", "secret_key": "..." }
-   ```
-2. **Check the keys** (optional, outside Fusion):
+1. **Install in Fusion:** go to Utilities > Add-ins > Scripts and Add-ins > Add-ins tab, click **+**, choose the `OnshapeLink` folder, then click **Run** (and tick *Run on Startup*).
+2. An **ONSHAPE** panel with **Link Onshape Parts** and **Update from Onshape** appears on the Design > Solid tab and on every Manufacture tab.
+3. **Onshape API keys:** go to https://dev-portal.onshape.com/keys and create a key with **Read** permission. In Fusion, open the **ONSHAPE** panel's dropdown, click **Onshape API Keys**, and paste the access and secret keys. The add-in checks them with Onshape and saves them in `~/.onshape_fusion/config.json` (readable by your user only). If no keys are set, **Link Onshape Parts** opens this dialog for you.
+4. **Check the keys** (optional, outside Fusion):
    ```bash
    python3 tools/check_onshape.py --docs
    ```
-3. **Install in Fusion:** go to Utilities > Add-ins > Scripts and Add-ins > Add-ins tab, click **+**, choose the `OnshapeLink` folder, then click **Run** (and tick *Run on Startup*).
-4. An **ONSHAPE** panel with **Link Onshape Parts** and **Update from Onshape** appears on the Design > Solid tab and on every Manufacture tab.
 
 ## Use
 
