@@ -1,46 +1,101 @@
 # OnshapeLink for Fusion
 
-Bring Onshape parts into a Fusion design, and update them in place when the model changes, so your Manufacture setups and toolpaths are kept.
+**Design in Onshape, machine in Fusion.** OnshapeLink is an Autodesk Fusion add-in that brings Onshape parts into a Fusion design and updates them in place when the model changes. Your Manufacture setups stay, and toolpath selections are re-linked to the new geometry.
 
-## How it works
+![Two Onshape parts linked into a Fusion design, with the ONSHAPE panel at the right of the toolbar](docs/images/linked-parts.png)
 
-- **Link Onshape Parts** opens a panel. It lists the Onshape documents you changed in the last 30 days, and the search box searches all of them. Pick a document, click **Next**, and tick parts (or a whole Part Studio).
-- Each part is exported from Onshape as ACIS (`.sat`), read straight into Fusion, scaled from Onshape's mm, and added as a Base Feature:
-  - **Assembly designs:** one component per part.
-  - **Part designs**, which allow only one component: in the root component.
-- **Update from Onshape** exports the linked parts again and swaps the new geometry into the existing bodies, so setups keep pointing at them. Before the swap it records each toolpath's selected edges and faces by geometry. After the swap it:
-  - reselects the same geometry on the new body (to within 0.01 mm), and keeps each selection's settings,
-  - keeps open contours running the same way, so the tool stays on the same side,
-  - regenerates out-of-date toolpaths.
-- Selections on geometry that actually changed are listed for re-picking. Fusion would otherwise keep them pointing at the wrong geometry, so they are emptied: the operation then shows a "missing selections" warning and makes no toolpath until you re-pick.
-- Onshape requests run on a background thread, so Fusion stays responsive.
-- Links are saved in the Fusion design, so they still work after you close and reopen it. One design can link parts from several Onshape documents.
+## Why
 
-## Setup
+When you re-import a changed model, toolpaths lose the edges and faces they were built on. OnshapeLink replaces the geometry inside the existing Fusion bodies, then uses Onshape's own entity IDs to find each selected edge, face and vertex again.
 
-1. **Install in Fusion:** go to Utilities > Add-ins > Scripts and Add-ins > Add-ins tab, click **+**, choose the `OnshapeLink` folder, then click **Run** (and tick *Run on Startup*).
-2. An **ONSHAPE** panel with **Link Onshape Parts** and **Update from Onshape** appears on the Design > Solid tab and on every Manufacture tab.
-3. **Onshape API keys:** go to https://dev-portal.onshape.com/keys and create a key with **Read** permission. In Fusion, open the **ONSHAPE** panel's dropdown, click **Onshape API Keys**, and paste the access and secret keys. The add-in checks them with Onshape and saves them in `~/.onshape_fusion/config.json` (readable by your user only). If no keys are set, **Link Onshape Parts** opens this dialog for you.
-4. **Check the keys** (optional, outside Fusion):
-   ```bash
-   python3 tools/check_onshape.py --docs
-   ```
+## Features
+
+- **Browse Onshape from Fusion.** See the documents you changed in the last 30 days, or search your 500 most recently changed ones.
+- **Pick only what you need.** Link single parts or a whole Part Studio. One design can link parts from several documents.
+- **Update with one click.** Every linked part is exported again and swapped in place, and renamed parts are renamed in Fusion.
+- **Keep your CAM work.** Contour, face and hole selections are re-linked with their settings, and open contours keep their direction so the tool stays on the same side.
+- **Avoid cutting the wrong place.** A selection that can't be re-linked is emptied and listed for you to re-pick.
+- **Regenerate automatically.** Out-of-date toolpaths regenerate after an update.
+- **Keep working while it loads.** Onshape requests run in the background.
+- **Links are saved in the design**, so they still work after you close and reopen it.
+
+## Screenshots
+
+| 1. Choose a document | 2. Tick the parts to link |
+| --- | --- |
+| ![Document picker listing recently changed Onshape documents](docs/images/choose-document.png) | ![Part picker with two parts ticked and a Link 2 parts button](docs/images/choose-parts.png) |
+
+## Install
+
+You need Autodesk Fusion on macOS or Windows, and an Onshape account.
+
+1. Download or clone this repository.
+2. In Fusion, go to **Utilities > Add-ins > Scripts and Add-ins > Add-ins**, click **+**, and choose the `OnshapeLink` folder.
+3. Click **Run**, and tick **Run on Startup** to load it every time.
+
+An **ONSHAPE** panel appears on the Design workspace's Solid tab and on every Manufacture tab.
+
+### Add your Onshape API keys
+
+1. Create a key with **Read** permission at <https://dev-portal.onshape.com/keys>.
+2. In Fusion, open the **ONSHAPE** panel's dropdown and click **Onshape API Keys**.
+3. Paste the access key and secret key, and click **Save**.
+
+The add-in checks the keys with Onshape, then stores them unencrypted in `~/.onshape_fusion/config.json`. On macOS, only your user account can read that file.
 
 ## Use
 
-1. In a Fusion design, click **Link Onshape Parts**, pick a document, tick the parts, and click **Link**.
-2. Set up CAM as usual.
-3. After you change the model in Onshape, click **Update from Onshape**. Read the summary, close it, and the toolpaths regenerate.
+1. Open a parametric Fusion design and click **Link Onshape Parts**.
+2. Pick a document, click **Next**, tick the parts, and click **Link**.
+3. Create your setups and toolpaths in the Manufacture workspace.
+4. After you change the model in Onshape, click **Update from Onshape**.
+5. Read the summary, and re-pick any selections it lists. Toolpaths regenerate when you close it.
+
+Always check regenerated toolpaths before you machine.
+
+## How it works
+
+1. **Export:** each part is exported from Onshape as ACIS (`.sat`), along with its topology and stable entity IDs.
+2. **Import:** the geometry becomes a Base Feature. Each part gets its own component, except in Fusion Part designs, which allow only one.
+3. **Update:** the new geometry is swapped into the existing bodies.
+4. **Re-link:** each CAM selection is matched by its Onshape ID. Entities without an ID are matched by geometry, to within 0.01 mm.
+
+To change the matching method, set `"cam_match"` in `~/.onshape_fusion/config.json`:
+
+| Value | Behavior |
+| --- | --- |
+| `"onshape_id"` | Match by Onshape entity ID (default) |
+| `"geometry"` | Match only geometry that hasn't changed |
+| `"off"` | Don't re-link. Selections can end up on the wrong geometry |
+
+## Limitations
+
+- Re-linking by Onshape ID is a prototype. An edge or face that no longer exists in Onshape has to be re-picked.
+- Keeping an open contour's direction relies on a Fusion API that isn't officially supported (`CurveSelection.outputGeometry`).
+- Updates always use the latest state of the Onshape workspace, not a version.
+- Parts deleted in Onshape are reported and left unchanged in Fusion.
+- Only solid and surface parts are listed. Meshes, wires, composite parts and flat patterns aren't.
+- The picker works with documents on `cad.onshape.com` only.
 
 ## Troubleshooting
 
-- Everything the add-in does is logged to `~/.onshape_fusion/onshapelink.log`: each Onshape request with its duration, each imported body's size, and every CAM selection re-link attempt.
-- After you edit the add-in's code, stop and re-run it in Utilities > Add-ins. It reloads its own modules.
+- **Log file:** `~/.onshape_fusion/onshapelink.log` records each Onshape request, import and re-link attempt.
+- **Check your keys outside Fusion:**
 
-## Limits
+  ```bash
+  python3 tools/check_onshape.py --docs
+  ```
 
-- Only geometry that is unchanged is re-linked automatically. A contour along an edge that changed (moved, got longer, was split) has to be re-picked.
-- Keeping an open contour's direction relies on `CurveSelection.outputGeometry`, which Fusion marks as not officially supported.
-- Parts deleted in Onshape are reported and left as they are. Renamed parts are renamed in Fusion.
-- It always pulls the latest workspace state of the Onshape document.
-- Only solid and surface parts are listed (no meshes, wires, composite parts or flat patterns).
+## Development
+
+| Path | Purpose |
+| --- | --- |
+| [`OnshapeLink/OnshapeLink.py`](OnshapeLink/OnshapeLink.py) | Add-in entry point, commands and toolbar |
+| [`OnshapeLink/onshape_client.py`](OnshapeLink/onshape_client.py) | Onshape REST client |
+| [`OnshapeLink/onshape_ids.py`](OnshapeLink/onshape_ids.py) | Maps Fusion geometry to Onshape IDs |
+| [`OnshapeLink/cam_remap.py`](OnshapeLink/cam_remap.py) | Saves and re-links CAM selections |
+| [`OnshapeLink/picker/picker.html`](OnshapeLink/picker/picker.html) | Document and part picker |
+| [`tools/check_onshape.py`](tools/check_onshape.py) | Tests API keys and exports |
+| [`tools/fusion_dev.py`](tools/fusion_dev.py) | Reloads and drives the add-in from a terminal |
+
+After you edit the code, stop and re-run the add-in in Fusion. To use `fusion_dev.py` instead, set `"dev_channel": true` in `~/.onshape_fusion/config.json` and restart the add-in once. The channel runs any Python code written to its command file, so leave it off when you aren't developing.

@@ -169,7 +169,18 @@ def _find(sig, body):
 # snapshot / remap
 # ---------------------------------------------------------------------------
 def _cam(design):
-    return adsk.cam.CAM.cast(design.parentDocument.products.itemByProductType("CAMProductType"))
+    """The document's CAM product, or None if it has no Manufacture data yet.
+
+    Looks through the products instead of using itemByProductType(), which
+    raises "failed to find product" when there is none. In testing, the next
+    Fusion API call then failed with the same error, even with that one caught.
+    """
+    products = design.parentDocument.products
+    for i in range(products.count):
+        cam = adsk.cam.CAM.cast(products.item(i))
+        if cam:
+            return cam
+    return None
 
 
 def _owners(cam):
