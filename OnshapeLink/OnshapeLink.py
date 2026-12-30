@@ -434,18 +434,28 @@ def _save_topology(bf, details):
         bf.attributes.add(ATTR_GROUP, ATTR_TOPO, json.dumps(details))
 
 
-def _old_maps(targets):
-    """{body key: BodyMap} for the current bodies, from the saved topology."""
+def _saved_topology(bf):
+    attr = bf.attributes.itemByName(ATTR_GROUP, ATTR_TOPO)
+    return json.loads(attr.value) if attr else None
+
+
+def _old_maps(targets, topos):
+    """{body key: BodyMap} for the current bodies, from the saved topology.
+
+    topos: the saved topology for each target, with its IDs brought up to date.
+
+    A body key is (index in targets, body index). The part's own ID is not
+    enough: a copied component links to the same part.
+    """
     maps = {}
-    for bf, l in targets:
-        attr = bf.attributes.itemByName(ATTR_GROUP, ATTR_TOPO)
-        if not attr:
+    for n, (bf, l) in enumerate(targets):
+        details = topos[n]
+        if not details:
             osc.log("osid: %s has no saved Onshape IDs (linked before they were saved); "
                     "its selections use geometry this time" % l["name"])
             continue
-        details = json.loads(attr.value)
         for i in range(bf.bodies.count):
-            maps[(_link_key(l), i)] = onshape_ids.BodyMap(bf.bodies.item(i), details)
+            maps[(n, i)] = onshape_ids.BodyMap(bf.bodies.item(i), details)
     return maps
 
 
@@ -570,8 +580,10 @@ class UpdateExecute(adsk.core.CommandEventHandler):
                 raise osc.OnshapeError(
                     "No linked Onshape parts here. Use 'Link Onshape Parts' first.")
             by_doc = {}
-            for _, l in links:
-                by_doc.setdefault(_doc_key(l), []).append(dict(l))
+            for bf, l in links:
+                topo = _saved_topology(bf)
+                by_doc.setdefault(_doc_key(l), []).append(
+                    dict(l, topo=topo, key=_link_key(l, topo)))
             jobs = [{"doc": dict(zip(DOC_KEYS, k)), "links": ls} for k, ls in by_doc.items()]
             clients = {k: osc.OnshapeClient.from_config(k[0]) for k in by_doc}
             _update_pd = _ui.createProgressDialog()
@@ -591,8 +603,34 @@ _update_pd = None  # progress dialog while an update runs
 _update_result = None  # handed from the worker thread to the apply command
 
 
-def _link_key(l):
-    return "%s|%s|%s" % (l["did"], l["eid"], l["partId"])
+def _link_key(l, topo):
+    """Identifies a linked part. A part ID only means something together with
+    the microversion it was read at."""
+    return "|".join([str(l[k]) for k in DOC_KEYS + ("eid", "partId")]
+                    + [str((topo or {}).get("mv"))])
+
+
+def _resolve_links(client, doc, links):
+    """Set each link's current part ID ("now", None if the part is gone) and
+    bring the IDs in its saved topology up to date. Worker thread."""
+    groups = {}
+    for l in links:
+        l["now"] = l["partId"]
+        # Links made before IDs were saved have no microversion to translate
+        # from, and a version or microversion never changes.
+        if doc["wvm"] == "w" and l["topo"] and l["topo"].get("mv"):
+            groups.setdefault((l["eid"], l["topo"]["mv"]), []).append(l)
+    for (eid, mv), ls in groups.items():
+        want = [l["partId"] for l in ls]
+        for l in ls:
+            want += onshape_ids.topology_ids(l["topo"])
+        ids = client.translate_ids(doc["did"], doc["wvm"], doc["wvmid"], eid, mv, want)
+        for l in ls:
+            now = ids.get(l["partId"]) or []
+            l["now"] = now[0] if len(now) == 1 else None
+            l["topo"] = onshape_ids.translate_topology(l["topo"], ids)
+            if l["now"] != l["partId"]:
+                osc.log("update: %s is now part %s (was %s)" % (l["name"], now, l["partId"]))
 
 
 def _update_progress(msg):
@@ -603,7 +641,8 @@ def _update_worker(jobs, clients):
     """Background thread: no Fusion API calls except fireCustomEvent."""
     global _update_result
     t0 = time.time()
-    res = {"paths": {}, "names": {}, "details": {}, "missing": [], "errors": [], "tmp": None}
+    res = {"paths": {}, "names": {}, "details": {}, "part_ids": {}, "old_topo": {},
+           "missing": [], "errors": [], "tmp": None}
     try:
         res["tmp"] = tempfile.mkdtemp(prefix="onshapelink_")
         for job in jobs:
@@ -614,19 +653,26 @@ def _update_worker(jobs, clients):
                 current = {}
                 for eid in sorted({l["eid"] for l in job["links"]}):
                     current.update(client.studio_parts(doc["did"], doc["wvm"], doc["wvmid"], eid))
-                todo = [l for l in job["links"] if (l["eid"], l["partId"]) in current]
+                # A deleted Part Studio has no parts, and no IDs to translate.
+                live = {eid for eid, _ in current}
+                _resolve_links(client, doc, [l for l in job["links"] if l["eid"] in live])
+                todo = [l for l in job["links"] if (l["eid"], l.get("now")) in current]
                 res["missing"] += [l["name"] for l in job["links"]
-                                   if (l["eid"], l["partId"]) not in current]
+                                   if (l["eid"], l.get("now")) not in current]
                 if not todo:
                     continue
                 _update_progress("Exporting %d part(s) from Onshape..." % len(todo))
+                items = {(l["eid"], l["now"]): {"eid": l["eid"], "partId": l["now"],
+                                                "name": l["name"]} for l in todo}
                 paths, details = client.export_with_ids(
-                    doc["did"], doc["wvm"], doc["wvmid"], todo, res["tmp"])
+                    doc["did"], doc["wvm"], doc["wvmid"], list(items.values()), res["tmp"])
                 for l in todo:
-                    k = (l["eid"], l["partId"])
-                    res["paths"][_link_key(l)] = paths[k]
-                    res["details"][_link_key(l)] = details.get(k)
-                    res["names"][_link_key(l)] = current[k]["name"]
+                    k = (l["eid"], l["now"])
+                    res["paths"][l["key"]] = paths[k]
+                    res["details"][l["key"]] = details.get(k)
+                    res["names"][l["key"]] = current[k]["name"]
+                    res["part_ids"][l["key"]] = l["now"]
+                    res["old_topo"][l["key"]] = l["topo"]
             except Exception as e:
                 osc.log("update export failed: %s" % _error_text(e))
                 res["errors"].append(_error_text(e))
@@ -691,7 +737,17 @@ class ApplyUpdateExecute(adsk.core.CommandEventHandler):
 
 def _apply_update(res):
     design = _design()
-    targets = [(bf, l) for bf, l in _links(design) if _link_key(l) in res["paths"]]
+    targets, keys = [], []
+    for bf, l in _links(design):
+        k = _link_key(l, _saved_topology(bf))
+        if k in res["paths"]:
+            targets.append((bf, l))
+            keys.append(k)
+    old_topos = [res["old_topo"].get(k) for k in keys]
+    if res["paths"] and not targets:
+        raise osc.OnshapeError(
+            "The exported parts aren't linked in the active design, so nothing was updated. "
+            "Switch back to the linked design and run Update from Onshape again.")
 
     try:
         cam_remap.MODE = osc.load_config().get("cam_match", CAM_MATCH)
@@ -699,13 +755,13 @@ def _apply_update(res):
         cam_remap.MODE = CAM_MATCH
     osc.log("update: CAM matching mode is '%s'" % cam_remap.MODE)
     timer = _Timer("update on the main thread")
-    maps = _old_maps(targets) if cam_remap.MODE == "onshape_id" else {}
+    maps = _old_maps(targets, old_topos) if cam_remap.MODE == "onshape_id" else {}
 
     # Remember what CAM selections point at before the geometry is replaced.
     body_keys = []
-    for bf, l in targets:
+    for n, (bf, _) in enumerate(targets):
         for i in range(bf.bodies.count):
-            body_keys.append((bf.bodies.item(i), (_link_key(l), i)))
+            body_keys.append((bf.bodies.item(i), (n, i)))
     try:
         snap = cam_remap.snapshot(design, body_keys, maps)
     except Exception:
@@ -714,14 +770,17 @@ def _apply_update(res):
     timer.step("snapshot")
 
     updated, failed = [], []
-    for bf, l in targets:
-        k = _link_key(l)
+    swapped = set()  # indexes in targets that have the new geometry
+    for n, (bf, l) in enumerate(targets):
+        k = keys[n]
         try:
             bodies = _bodies_from_file(res["paths"][k], l["name"])
             timer.step("read file")
             _swap_bodies(bf, bodies)
+            swapped.add(n)
             timer.step("swap")
             l["name"] = res["names"].get(k, l["name"])
+            l["partId"] = res["part_ids"][k]
             bf.attributes.add(ATTR_GROUP, ATTR_LINK, json.dumps(l))
             _name_bodies(bf, l["name"])
             _save_topology(bf, res["details"].get(k))
@@ -737,12 +796,13 @@ def _apply_update(res):
         cam_remap.probe(snap, "after swap")
         timer.step("probe")
         new_bodies, new_maps = {}, {}
-        for bf, l in targets:
+        for n, (bf, l) in enumerate(targets):
+            # A part that failed to update still has its old geometry and IDs.
+            d = res["details"].get(keys[n]) if n in swapped else old_topos[n]
             for i in range(bf.bodies.count):
-                new_bodies[(_link_key(l), i)] = bf.bodies.item(i)
-                d = res["details"].get(_link_key(l))
+                new_bodies[(n, i)] = bf.bodies.item(i)
                 if d:
-                    new_maps[(_link_key(l), i)] = onshape_ids.BodyMap(bf.bodies.item(i), d)
+                    new_maps[(n, i)] = onshape_ids.BodyMap(bf.bodies.item(i), d)
         try:
             fixed, broken = cam_remap.remap(snap, new_bodies, new_maps)
         except Exception:

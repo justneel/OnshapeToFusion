@@ -296,6 +296,20 @@ class OnshapeClient:
                 out["vertices"].append({"id": v["id"], "p": pt(v["point"])})
         return out
 
+    def translate_ids(self, did, wvm, wvmid, eid, source_mv, ids):
+        """{old id: [current ids]} for part, face, edge and vertex IDs.
+
+        IDs are only stable while the features before them stay the same:
+        deleting a feature can renumber every part after it, and an old ID can
+        then belong to a different part. source_mv is the document microversion
+        the IDs were read at. An ID that no longer resolves gives [].
+        """
+        r = self._request("POST", "/partstudios/d/%s/%s/%s/e/%s/idtranslations"
+                          % (did, wvm, wvmid, eid),
+                          body={"sourceDocumentMicroversion": source_mv, "ids": sorted(set(ids))})
+        return {i["source"]: (i.get("target") or []) if i.get("status") == "OK" else []
+                for i in r["ids"]}
+
     def _usable_parts(self, ps, eid=None):
         out = {}
         for p in ps:

@@ -74,6 +74,7 @@ To change the matching method, set `"cam_match"` in `~/.onshape_fusion/config.js
 - Keeping an open contour's direction relies on a Fusion API that isn't officially supported (`CurveSelection.outputGeometry`).
 - Updates always use the latest state of the Onshape workspace, not a version.
 - Parts deleted in Onshape are reported and left unchanged in Fusion.
+- Deleting features in Onshape can renumber its parts. Updates follow the new IDs, except for parts linked before the add-in saved Onshape IDs: link those again.
 - Only solid and surface parts are listed. Meshes, wires, composite parts and flat patterns aren't.
 - The picker works with documents on `cad.onshape.com` only.
 

@@ -49,6 +49,29 @@ def _p(p):
     return (p.x, p.y, p.z)
 
 
+def topology_ids(details):
+    """Every entity ID in a saved topology."""
+    return [o["id"] for kind in ("faces", "edges", "vertices") for o in details[kind]]
+
+
+def translate_topology(details, ids):
+    """A copy of a saved topology with its IDs replaced by the current ones.
+
+    ids: {old id: [current ids]}. An entity that is gone (or was split) gets an
+    ID that matches nothing, because its old ID may now be another entity's.
+    """
+    def new(i):
+        t = ids.get(i) or []
+        return t[0] if len(t) == 1 else "gone:" + i
+
+    out = dict(details)
+    for kind in ("faces", "edges", "vertices"):
+        out[kind] = [dict(o, id=new(o["id"])) for o in details[kind]]
+    for f in out["faces"]:
+        f["edges"] = [new(i) for i in f["edges"]]
+    return out
+
+
 class _OsEdge:
     """An Onshape edge, with a test for "this point is on it" and where."""
 
