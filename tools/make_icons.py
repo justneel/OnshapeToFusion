@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Neel
 """Draw the toolbar icons into OnshapeLink/resources (no dependencies).
 
   python3 tools/make_icons.py

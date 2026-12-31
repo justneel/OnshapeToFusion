@@ -42,7 +42,7 @@ An **ONSHAPE** panel appears on the Design workspace's Solid tab and on every Ma
 2. In Fusion, open the **ONSHAPE** panel's dropdown and click **Onshape API Keys**.
 3. Paste the access key and secret key, and click **Save**.
 
-The add-in checks the keys with Onshape, then stores them unencrypted in `~/.onshape_fusion/config.json`. On macOS, only your user account can read that file.
+The add-in sends the keys only to `onshape.com` servers. It checks them with Onshape, then stores them unencrypted in `~/.onshape_fusion/config.json`. On macOS, only your user account can read that file.
 
 ## Use
 
@@ -104,3 +104,11 @@ To change the matching method, set `"cam_match"` in `~/.onshape_fusion/config.js
 | [`tools/fusion_dev.py`](tools/fusion_dev.py) | Reloads and drives the add-in from a terminal |
 
 After you edit the code, stop and re-run the add-in in Fusion. To use `fusion_dev.py` instead, set `"dev_channel": true` in `~/.onshape_fusion/config.json` and restart the add-in once. The channel runs any Python code written to its command file, so leave it off when you aren't developing.
+
+## License
+
+Copyright (C) 2026 Neel
+
+OnshapeLink is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It comes with no warranty. See [LICENSE](LICENSE) for the full text.
+
+OnshapeLink isn't affiliated with or endorsed by Onshape, PTC or Autodesk.

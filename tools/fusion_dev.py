@@ -1,8 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Neel
 """Drive the OnshapeLink add-in in a running Fusion (dev channel must be on).
 
   python3 tools/fusion_dev.py reload
   python3 tools/fusion_dev.py update
-  python3 tools/fusion_dev.py exec 'result = design.rootComponent.name'  # runs in the add-in module
+  python3 tools/fusion_dev.py exec 'result = _design().rootComponent.name'  # runs in the add-in module
 
 Needs "dev_channel": true in ~/.onshape_fusion/config.json and the add-in
 started once after that. See OnshapeLink/devchannel.py.
@@ -59,6 +61,9 @@ def main():
         print(__doc__)
         return 2
     cmd = sys.argv[1]
+    if cmd == "exec" and len(sys.argv) < 3:
+        print(__doc__)
+        return 2
     kw = {"code": sys.argv[2]} if cmd == "exec" else {}
     if cmd == "reload":  # via exec, so it also works with an older devchannel in memory
         cmd, kw = "exec", {"code": RELOAD}

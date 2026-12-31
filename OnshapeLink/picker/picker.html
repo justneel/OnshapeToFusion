@@ -1,4 +1,6 @@
 <!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     Copyright (C) 2026 Neel -->
 <html>
 <head>
 <meta charset="utf-8">
@@ -105,6 +107,7 @@ let selected = null;    // selected doc
 let studios = [];       // parts screen data
 let linkedParts = new Set();
 let picked = new Set();     // ticked part keys; survives filtering
+let linkRun = 0;            // goes up on every link and cancel, so a cancelled link can tell
 
 // ---- talking to Fusion ----------------------------------------------------
 function fusionReady() {
@@ -291,6 +294,7 @@ async function openDoc(doc) {
     renderParts();
     $("pq").focus();
   } catch (e) {
+    if (selected !== doc) return;
     $("parts").innerHTML = '<div class="msg err">Could not load parts: ' + esc(e.message) + "</div>";
   }
 }
@@ -351,19 +355,22 @@ $("link").addEventListener("click", async () => {
   studios.forEach((s) => s.parts.forEach((p) => {
     if (picked.has(partKey(s, p))) parts.push({eid: s.id, partId: p.partId, name: p.name, studio: s.name});
   }));
+  const run = ++linkRun;
   const n = parts.length, label = n + " part" + (n === 1 ? "" : "s");
   setBusy(true);
   try {
     setStatus("Exporting " + label + " from Onshape...", "busy");
-    await call("link", {doc: {did: selected.id, wvm: selected.wvm || "w", wvmid: selected.workspace, name: selected.name}, parts});
+    const {job} = await call("link", {doc: {did: selected.id, wvm: selected.wvm || "w", wvmid: selected.workspace, name: selected.name}, parts});
+    if (run !== linkRun) { await call("discard", {job}); return; }  // cancelled meanwhile
     setStatus("Adding " + label + " to Fusion...", "busy");
     const done = new Promise((resolve) => (onLinked = resolve));
-    await call("import");
+    await call("import", {job});
     const r = await done;
     if (r.error) throw new Error(r.error);
     setStatus("Linked " + label + ".", "ok");
     setTimeout(() => call("close").catch(() => {}), 1200);
   } catch (e) {
+    if (run !== linkRun) return;
     setStatus(e.message, "err");
     setBusy(false);
   }
@@ -376,7 +383,9 @@ function setBusy(on) {
   $("parts").style.opacity = on ? "0.6" : "";
 }
 
-for (const id of ["cancel1", "cancel2"]) $(id).addEventListener("click", () => call("close").catch(() => {}));
+for (const id of ["cancel1", "cancel2"]) {
+  $(id).addEventListener("click", () => { linkRun++; call("close").catch(() => {}); });
+}
 
 // ---- start -----------------------------------------------------------------
 async function start() {

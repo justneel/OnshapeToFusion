@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Neel
 """Minimal Onshape REST client used by the OnshapeLink Fusion add-in.
 
 Pure standard library so it runs inside Fusion's bundled Python and from a
@@ -5,6 +7,7 @@ normal terminal (see tools/check_onshape.py).
 """
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -36,6 +39,11 @@ _URL_RE = re.compile(
     r"https?://(?P<host>[^/]+)/documents/(?P<did>[0-9a-f]{24})/"
     r"(?P<wvm>[wvm])/(?P<wvmid>[0-9a-f]{24})(?:/e/(?P<eid>[0-9a-f]{24}))?"
 )
+
+
+# The API keys are sent to this host, and it can come from a Fusion design or a
+# pasted URL, so only Onshape's own domain is allowed.
+_HOST_RE = re.compile(r"([a-z0-9-]+\.)*onshape\.com", re.IGNORECASE)
 
 
 class OnshapeError(Exception):
@@ -185,6 +193,8 @@ class DocumentList:
 
 class OnshapeClient:
     def __init__(self, access_key, secret_key, host="cad.onshape.com"):
+        if not _HOST_RE.fullmatch(host or ""):
+            raise OnshapeError("Not an Onshape server: %s" % host)
         token = base64.b64encode(("%s:%s" % (access_key, secret_key)).encode()).decode()
         self._auth = "Basic " + token
         self.base = "https://" + host
@@ -222,9 +232,11 @@ class OnshapeClient:
                     % (e.code, detail)
                 )
             raise OnshapeError("Onshape %s %s failed (%d): %s" % (method, path, e.code, detail))
-        except urllib.error.URLError as e:
-            log("%s %s -> %s, %.2fs" % (method, path, e.reason, time.time() - t0))
-            raise OnshapeError("Could not reach Onshape: %s" % e.reason)
+        except (OSError, http.client.HTTPException) as e:
+            # URLError, or a timeout or dropped connection while reading the reply.
+            reason = getattr(e, "reason", None) or e
+            log("%s %s -> %s, %.2fs" % (method, path, reason, time.time() - t0))
+            raise OnshapeError("Could not reach Onshape: %s" % reason)
         return payload if raw else json.loads(payload or b"null")
 
     def whoami(self, timeout=20):

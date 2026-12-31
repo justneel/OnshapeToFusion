@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Neel
 """OnshapeLink: link Onshape parts into a Fusion design and update them in place.
 
 Each linked Onshape part lives in its own Fusion component, inside a Base
@@ -70,7 +72,13 @@ def _design():
     doc = _app.activeDocument
     if not doc:
         raise osc.OnshapeError("Open a Fusion design first.")
-    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
+    # Not itemByProductType(): it raises when there is none (see cam_remap._cam).
+    products = doc.products
+    design = None
+    for i in range(products.count):
+        design = adsk.fusion.Design.cast(products.item(i))
+        if design:
+            break
     if not design:
         raise osc.OnshapeError("The active document has no design.")
     if design.designType != adsk.fusion.DesignTypes.ParametricDesignType:
@@ -222,6 +230,7 @@ def _name_bodies(bf, name):
 # that does the import (so it is one undoable step).
 # ---------------------------------------------------------------------------
 _doc_list = None  # osc.DocumentList behind the open picker
+_exports = {}  # finished exports waiting for the palette to import or discard them
 _pending_link = None  # {"doc": {...}, "parts": [...]} handed from palette to command
 
 
@@ -307,7 +316,6 @@ class PickerMessage(adsk.core.HTMLEventHandler):
             client = osc.OnshapeClient.from_config(doc["host"])
 
             def work():
-                global _pending_link
                 tmp = tempfile.mkdtemp(prefix="onshapelink_")
                 try:
                     paths, details = client.export_with_ids(
@@ -315,13 +323,20 @@ class PickerMessage(adsk.core.HTMLEventHandler):
                 except Exception:
                     shutil.rmtree(tmp, ignore_errors=True)
                     raise
-                _pending_link = {"doc": doc, "parts": parts, "paths": paths, "tmp": tmp,
+                _exports[tmp] = {"doc": doc, "parts": parts, "paths": paths, "tmp": tmp,
                                  "details": details}
-                return {"exported": len(parts)}
+                return {"exported": len(parts), "job": tmp}
             return work
         if action == "import":
             # 2) Bring the exported files into the design, as one undoable command.
+            _pending_link = _exports.pop(data["job"], None)
             _ui.commandDefinitions.itemById(CMD_DO_LINK).execute()
+            return {"ok": True}
+        if action == "discard":
+            # Cancelled during the export.
+            job = _exports.pop(data["job"], None)
+            if job:
+                shutil.rmtree(job["tmp"], ignore_errors=True)
             return {"ok": True}
         if action == "close":
             _hide_picker()
@@ -525,7 +540,8 @@ class KeysCreated(adsk.core.CommandCreatedEventHandler):
             secret = inputs.addStringValueInput("secret_key", "Secret key",
                                                 cfg.get("secret_key", ""))
             secret.isPassword = True
-            for h, event in ((KeysValidate(), cmd.validateInputs), (KeysExecute(), cmd.execute)):
+            for h, event in ((KeysValidate(), cmd.validateInputs), (KeysExecute(), cmd.execute),
+                             (KeysClosed(), cmd.destroy)):
                 event.add(h)
                 _handlers.append(h)
         except Exception as e:
@@ -570,6 +586,14 @@ class KeysExecute(adsk.core.CommandEventHandler):
             _report_error(e)
 
 
+class KeysClosed(adsk.core.CommandEventHandler):
+    """Saved or cancelled: don't open the picker the next time keys are saved."""
+
+    def notify(self, args):
+        global _link_after_keys
+        _link_after_keys = False
+
+
 # ---------------------------------------------------------------------------
 # Update command: re-export every linked part and swap geometry in place
 # ---------------------------------------------------------------------------
@@ -589,9 +613,10 @@ class UpdateExecute(adsk.core.CommandEventHandler):
 
     def notify(self, args):
         global _update_pd
+        if _update_pd is not None:  # its dialog may be hidden; leave it alone
+            _report_error(osc.OnshapeError("An update is already running."))
+            return
         try:
-            if _update_pd is not None:
-                raise osc.OnshapeError("An update is already running.")
             design = _design()
             links = _links(design)
             if not links:

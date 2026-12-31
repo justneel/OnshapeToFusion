@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Neel
 """Keep CAM geometry selections working across an Onshape update.
 
 When a linked body's geometry is swapped, every face, edge and vertex in it is
@@ -396,6 +398,7 @@ def _disable(entry, label):
     except Exception as e:
         log("CAM %s: could not empty selection: %s" % (label, e))
     return "could NOT be emptied: check it before machining"
+
 
 def _fmt_dir(d):
     if not d:

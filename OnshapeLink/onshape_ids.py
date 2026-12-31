@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Neel
 """Find Fusion BRep entities by Onshape's stable entity IDs (prototype).
 
 Onshape gives every face, edge and vertex an ID that survives model changes

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Neel
 """Development control channel: drive the add-in from outside Fusion.
 
 Off unless ~/.onshape_fusion/config.json has "dev_channel": true.

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Neel
 """Test your Onshape API keys and export outside Fusion.
 
   python3 tools/check_onshape.py --docs                   # list your documents, newest first
