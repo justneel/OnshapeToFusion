@@ -9,6 +9,7 @@ import json
 import os
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -138,6 +139,50 @@ def _ssl_context():
     return ctx
 
 
+class DocumentList:
+    """Your documents, most recently modified first, fetched a page at a time.
+
+    load() carries on from the last page fetched, so no page is requested twice.
+    """
+
+    def __init__(self, client):
+        self._client = client
+        self._lock = threading.Lock()
+        self._docs = {}  # id -> doc; a page can repeat one if documents change meanwhile
+        self._offset = 0
+        self._done = False
+
+    def load(self, newer_than=None, max_docs=500):
+        """[{id, name, modifiedAt, workspace, owner}]
+
+        newer_than: ISO date string; stop once documents get older than it.
+        """
+        with self._lock:
+            last = ""
+            while not self._done and len(self._docs) < max_docs:
+                r = self._client._request("GET", "/documents", {
+                    "sortColumn": "modifiedAt", "sortOrder": "desc",
+                    "offset": self._offset, "limit": 20,
+                })
+                items = r.get("items") or []
+                for d in items:
+                    ws = (d.get("defaultWorkspace") or {}).get("id")
+                    if not ws:
+                        continue
+                    last = d.get("modifiedAt") or ""
+                    self._docs.setdefault(d["id"], {
+                        "id": d["id"], "name": d.get("name") or d["id"],
+                        "modifiedAt": last,
+                        "workspace": ws,
+                        "owner": (d.get("owner") or {}).get("name", ""),
+                    })
+                self._offset += len(items)
+                self._done = not items or not r.get("next")
+                if newer_than and last and last < newer_than:
+                    break
+            return list(self._docs.values())
+
+
 class OnshapeClient:
     def __init__(self, access_key, secret_key, host="cad.onshape.com"):
         token = base64.b64encode(("%s:%s" % (access_key, secret_key)).encode()).decode()
@@ -154,7 +199,7 @@ class OnshapeClient:
     def _request(self, method, path, query=None, body=None, raw=False, timeout=120):
         url = self.base + "/api/%s%s" % (API_VERSION, path)
         if query:
-            url += "?" + urllib.parse.urlencode(query)
+            url += "?" + urllib.parse.urlencode(query, doseq=True)
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Authorization", self._auth)
@@ -191,35 +236,14 @@ class OnshapeClient:
         return r.get("name") or r.get("email") or r["id"]
 
     # ---- documents / parts ----------------------------------------------
-    def documents(self, max_docs=500, newer_than=None):
-        """Your documents, most recently modified first.
+    def documents(self, max_docs=500):
+        """Your documents, most recently modified first (see DocumentList)."""
+        return DocumentList(self).load(max_docs=max_docs)
 
-        newer_than: ISO date string; stop once documents get older than it.
-        [{id, name, modifiedAt, workspace, owner}]
-        """
-        out, offset = [], 0
-        while len(out) < max_docs:
-            r = self._request("GET", "/documents", {
-                "sortColumn": "modifiedAt", "sortOrder": "desc",
-                "offset": offset, "limit": 20,
-            })
-            items = r.get("items") or []
-            for d in items:
-                ws = (d.get("defaultWorkspace") or {}).get("id")
-                if not ws:
-                    continue
-                out.append({
-                    "id": d["id"], "name": d.get("name") or d["id"],
-                    "modifiedAt": d.get("modifiedAt") or "",
-                    "workspace": ws,
-                    "owner": (d.get("owner") or {}).get("name", ""),
-                })
-            if not items or not r.get("next"):
-                break
-            if newer_than and out and out[-1]["modifiedAt"] < newer_than:
-                break
-            offset += len(items)
-        return out
+    def microversion(self, did, wid):
+        """The workspace's current microversion. Any edit in the document changes it."""
+        return self._request("GET", "/documents/d/%s/w/%s/currentmicroversion"
+                             % (did, wid))["microversion"]
 
     def part_studios(self, did, wvm, wvmid):
         """[{id, name}] for every Part Studio tab in the document."""
@@ -250,10 +274,11 @@ class OnshapeClient:
             raise
         return self._usable_parts(ps, eid)
 
-    def body_details(self, did, wvm, wvmid, eid, part_id):
-        """Onshape's topology for one part, with its stable entity IDs.
+    def studio_details(self, did, wvm, wvmid, eid, part_ids):
+        """{partId: topology} for parts of one Part Studio, in one request.
 
-        Returns {"mv": microversion, "faces": [...], "edges": [...], "vertices": [...]}
+        Topology is Onshape's description of the part, with its stable entity IDs:
+        {"mv": microversion, "faces": [...], "edges": [...], "vertices": [...]}
         with lengths in cm and areas in cm^2 (Fusion's units):
           face:   {"id", "type", "area", "lo", "hi" (box), "edges": [edge ids]}
           edge:   {"id", "type", "len", "s", "m", "e"}  (start, mid, end points)
@@ -261,9 +286,19 @@ class OnshapeClient:
                   (origin, normal, radius)
           vertex: {"id", "p"}
         """
-        r = self._request("GET", "/parts/d/%s/%s/%s/e/%s/partid/%s/bodydetails"
-                          % (did, wvm, wvmid, eid, urllib.parse.quote(part_id, safe="")))
+        # Surfaces are left out unless asked for.
+        r = self._request("GET", "/partstudios/d/%s/%s/%s/e/%s/bodydetails" % (did, wvm, wvmid, eid),
+                          {"partIds": sorted(set(part_ids)), "includeSurfaces": "true"})
+        out = {}
+        for pid in part_ids:
+            bodies = [b for b in r.get("bodies") or [] if b.get("id") == pid]
+            if not bodies:
+                raise OnshapeError("Onshape returned no geometry details for part %s." % pid)
+            out[pid] = self._topology(r, bodies)
+        return out
 
+    @staticmethod
+    def _topology(r, bodies):
         def pt(v):
             return [round(100.0 * v[k], 7) for k in ("x", "y", "z")]  # m -> cm
 
@@ -272,7 +307,7 @@ class OnshapeClient:
 
         out = {"mv": (r.get("microversionId") or {}).get("theId"),
                "faces": [], "edges": [], "vertices": []}
-        for b in r.get("bodies") or []:
+        for b in bodies:
             for f in b.get("faces") or []:
                 edges = [c["edgeId"] for lp in f.get("loops") or [] for c in lp.get("coedges") or []]
                 box = f.get("box") or {}
@@ -345,9 +380,16 @@ class OnshapeClient:
         )
         return t["id"]
 
-    def wait_translation(self, tid, timeout=300, poll=1.0, on_wait=None):
-        """Wait for a translation and return its externalData id."""
+    def wait_translation(self, tid, started=None, timeout=300, on_wait=None):
+        """Wait for a translation and return its externalData id.
+
+        started: time.time() when it was requested. Every check counts towards
+        Onshape's yearly call limit and exports take a few seconds, so the first
+        check is 2 s after the start and later ones are further and further apart.
+        """
         deadline = time.time() + timeout
+        delay = 2.0
+        time.sleep(max(0.0, (started or time.time()) + delay - time.time()))
         while True:
             t = self._request("GET", "/translations/%s" % tid)
             state = t.get("requestState")
@@ -362,7 +404,8 @@ class OnshapeClient:
                 raise OnshapeError("Timed out waiting for Onshape export.")
             if on_wait:
                 on_wait()
-            time.sleep(poll)
+            time.sleep(delay)
+            delay = min(delay + 1.0, 5.0)
 
     def download_external(self, did, fid, dest_path):
         data = self._request("GET", "/documents/d/%s/externaldata/%s" % (did, fid), raw=True)
@@ -381,36 +424,43 @@ class OnshapeClient:
         os.makedirs(dest_dir, exist_ok=True)
         started = {}
         for it in items:
-            started[(it["eid"], it["partId"])] = self.start_export(
-                did, wvm, wvmid, it["eid"], it["partId"], fmt)
+            tid = self.start_export(did, wvm, wvmid, it["eid"], it["partId"], fmt)
+            started[(it["eid"], it["partId"])] = (tid, time.time())
         paths = {}
-        for i, (key, tid) in enumerate(started.items()):
-            fid = self.wait_translation(tid, on_wait=on_wait)
+        for i, (key, (tid, t0)) in enumerate(started.items()):
+            fid = self.wait_translation(tid, t0, on_wait=on_wait)
             safe = re.sub(r"[^A-Za-z0-9_.-]", "_", "%s_%s" % key)
             paths[key] = self.download_external(
                 did, fid, os.path.join(dest_dir, "%d_%s%s" % (i, safe, ext)))
         return paths
 
-    def export_with_ids(self, did, wvm, wvmid, items, dest_dir, on_wait=None):
-        """export_parts() plus body_details() for each item.
+    def export_with_ids(self, did, wvm, wvmid, items, dest_dir, on_wait=None, mv=None):
+        """export_parts() plus the topology of each item (see studio_details()).
 
-        The export can't be pinned to a microversion, so read the microversion
-        before and after: if they differ, Onshape changed during the export and
-        the IDs may not match the exported geometry (logged, not fatal).
-        Returns (paths, {(eid, partId): details}).
+        mv: the workspace's microversion, if the caller has just read it.
+
+        The export can't be pinned to a microversion, so compare the microversion
+        before and after. If they are the same, the topology gets "exact": True:
+        the geometry is what Onshape had at that microversion. If they differ,
+        Onshape changed during the export and the IDs may not match the
+        exported geometry (logged, not fatal).
+        Returns (paths, {(eid, partId): topology}).
         """
-        first = items[0]
-        mv0 = self.body_details(did, wvm, wvmid, first["eid"], first["partId"])["mv"]
+        if wvm == "w" and not mv:
+            mv = self.microversion(did, wvmid)
         paths = self.export_parts(did, wvm, wvmid, items, dest_dir, on_wait)
-        details = {}
+        by_studio = {}
         for it in items:
-            key = (it["eid"], it["partId"])
-            details[key] = self.body_details(did, wvm, wvmid, it["eid"], it["partId"])
-            d = details[key]
-            log("osid: %s has %d faces, %d edges, %d vertices (microversion %s)"
-                % (it.get("name", key), len(d["faces"]), len(d["edges"]), len(d["vertices"]),
-                   d["mv"]))
-            if d["mv"] != mv0:
-                log("osid: WARNING Onshape changed during the export (%s -> %s); "
-                    "IDs may not match the geometry" % (mv0, d["mv"]))
+            by_studio.setdefault(it["eid"], []).append(it["partId"])
+        details = {}
+        for eid, part_ids in by_studio.items():
+            for pid, d in self.studio_details(did, wvm, wvmid, eid, part_ids).items():
+                details[(eid, pid)] = d
+                # Versions and microversions never change.
+                d["exact"] = wvm != "w" or d["mv"] == mv
+                log("osid: %s has %d faces, %d edges, %d vertices (microversion %s)"
+                    % (pid, len(d["faces"]), len(d["edges"]), len(d["vertices"]), d["mv"]))
+                if not d["exact"]:
+                    log("osid: WARNING Onshape changed during the export (%s -> %s); "
+                        "IDs may not match the geometry" % (mv, d["mv"]))
         return paths, details

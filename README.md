@@ -12,11 +12,12 @@ When you re-import a changed model, toolpaths lose the edges and faces they were
 
 - **Browse Onshape from Fusion.** See the documents you changed in the last 30 days, or search your 500 most recently changed ones.
 - **Pick only what you need.** Link single parts or a whole Part Studio. One design can link parts from several documents.
-- **Update with one click.** Every linked part is exported again and swapped in place, and renamed parts are renamed in Fusion.
+- **Update with one click.** Changed parts are swapped in place, and renamed parts are renamed in Fusion. Parts that are the same as before are left alone.
 - **Keep your CAM work.** Contour, face and hole selections are re-linked with their settings, and open contours keep their direction so the tool stays on the same side.
 - **Avoid cutting the wrong place.** A selection that can't be re-linked is emptied and listed for you to re-pick.
 - **Regenerate automatically.** Out-of-date toolpaths regenerate after an update.
 - **Keep working while it loads.** Onshape requests run in the background.
+- **Unlink any part.** It stays in your design, but updates no longer change it.
 - **Links are saved in the design**, so they still work after you close and reopen it.
 
 ## Screenshots
@@ -51,6 +52,8 @@ The add-in checks the keys with Onshape, then stores them unencrypted in `~/.ons
 4. After you change the model in Onshape, click **Update from Onshape**.
 5. Read the summary, and re-pick any selections it lists. Toolpaths regenerate when you close it.
 
+To stop updating a part, open the **ONSHAPE** panel's dropdown, click **Unlink Onshape Parts** and tick it. To link it again, use **Link Onshape Parts**, which adds a new copy.
+
 Always check regenerated toolpaths before you machine.
 
 ## How it works
@@ -71,6 +74,7 @@ To change the matching method, set `"cam_match"` in `~/.onshape_fusion/config.js
 ## Limitations
 
 - Re-linking by Onshape ID is a prototype. An edge or face that no longer exists in Onshape has to be re-picked.
+- Only toolpath selections are re-linked. When a part's geometry changes, timeline features that refer to its faces or edges, such as an Align or a sketch on a face, lose their references. Move features that act on whole bodies keep working.
 - Keeping an open contour's direction relies on a Fusion API that isn't officially supported (`CurveSelection.outputGeometry`).
 - Updates always use the latest state of the Onshape workspace, not a version.
 - Parts deleted in Onshape are reported and left unchanged in Fusion.

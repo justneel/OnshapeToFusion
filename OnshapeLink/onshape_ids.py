@@ -2,7 +2,7 @@
 
 Onshape gives every face, edge and vertex an ID that survives model changes
 (an edge keeps its ID when a dimension changes). The add-in saves Onshape's
-topology for each import (IDs plus geometry, see OnshapeClient.body_details).
+topology for each import (IDs plus geometry, see OnshapeClient.studio_details).
 Because that topology describes exactly the geometry that was imported, each
 Fusion entity can be mapped to its Onshape ID by geometry. Nothing is stored
 on the Fusion entities themselves.

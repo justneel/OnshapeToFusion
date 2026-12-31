@@ -8,6 +8,7 @@ CAM setups and toolpaths that reference it are kept (regenerate them after).
 
 import importlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -50,6 +51,7 @@ PALETTE_ID = "OnshapeLink_Picker"
 REPLY_EVENT = "OnshapeLink_Reply"  # custom event: background thread -> main thread
 UPDATE_EVENT = "OnshapeLink_Update_Progress"
 CMD_APPLY_UPDATE = "OnshapeLink_ApplyUpdate"  # hidden; swaps geometry after export
+CMD_UNLINK = "OnshapeLink_Unlink"  # dialog to unlink parts
 CMD_KEYS = "OnshapeLink_Keys"  # dialog to enter the Onshape API keys
 KEYS_URL = "https://dev-portal.onshape.com/keys"
 PANEL_ID = "OnshapeLink_Panel"
@@ -129,6 +131,51 @@ def _bodies_from_file(path, name):
     return result
 
 
+def _shape(body):
+    """Numbers describing a body's geometry (cm): its faces, edges and vertices."""
+    out = [("body", body.faces.count, body.edges.count, body.vertices.count),
+           (body.area, body.volume)]
+    for f in body.faces:
+        box = f.boundingBox
+        out += [("face", f.geometry.surfaceType), (f.area,), f.centroid.asArray(),
+                box.minPoint.asArray(), box.maxPoint.asArray()]
+    for e in body.edges:
+        ev = e.evaluator
+        _, a, b = ev.getEndPoints()
+        _, t0, t1 = ev.getParameterExtents()
+        _, mid = ev.getPointAtParameter((t0 + t1) / 2.0)
+        out += [("edge", e.geometry.curveType), (e.length,), a.asArray(), mid.asArray(),
+                b.asArray()]
+    out += [v.geometry.asArray() for v in body.vertices]
+    return out
+
+
+def _same_shape(a, b):
+    """True if two _shape() results match to within 0.0001 mm."""
+    def same(x, y):
+        if isinstance(x, float) or isinstance(y, float):
+            return math.isclose(x, y, rel_tol=1e-7, abs_tol=1e-5)
+        return x == y
+
+    return len(a) == len(b) and all(
+        len(p) == len(q) and all(same(x, y) for x, y in zip(p, q)) for p, q in zip(a, b))
+
+
+def _already_imported(bf, new_bodies):
+    """True if the base feature already holds exactly this geometry.
+
+    Its source bodies are what was imported, before later features (such as a
+    Move) changed them. If in doubt the answer is False: the part is swapped.
+    """
+    try:
+        old = list(bf.sourceBodies)
+        return len(old) == len(new_bodies) and all(
+            _same_shape(_shape(o), _shape(n)) for o, n in zip(old, new_bodies))
+    except Exception:
+        osc.log("could not compare %s with Onshape: %s" % (bf.name, traceback.format_exc()))
+        return False
+
+
 def _is_part_design(design):
     """Fusion "Part" designs hold a single component, so no child components."""
     try:
@@ -174,35 +221,7 @@ def _name_bodies(bf, name):
 # Link: an HTML palette to pick a document and parts, then a hidden command
 # that does the import (so it is one undoable step).
 # ---------------------------------------------------------------------------
-class _DocCache:
-    """Background-loaded list of every Onshape document."""
-
-    def __init__(self):
-        self.docs = None
-        self.error = None
-        self.thread = None
-
-    def start(self, client):
-        self.docs, self.error = None, None
-
-        def work():
-            try:
-                self.docs = client.documents()
-            except Exception as e:  # reported when the palette asks for it
-                self.error = e
-
-        self.thread = threading.Thread(target=work, daemon=True)
-        self.thread.start()
-
-    def get(self):
-        if self.thread:
-            self.thread.join()  # network only; no Fusion calls in the thread
-        if self.error:
-            raise self.error
-        return self.docs or []
-
-
-_doc_cache = _DocCache()
+_doc_list = None  # osc.DocumentList behind the open picker
 _pending_link = None  # {"doc": {...}, "parts": [...]} handed from palette to command
 
 
@@ -258,18 +277,17 @@ class PickerMessage(adsk.core.HTMLEventHandler):
         Fusion API calls must stay on the main thread, so they happen here,
         before the background part starts.
         """
-        global _pending_link
+        global _pending_link, _doc_list
         if action == "recentDocs":
-            client = osc.OnshapeClient.from_config()
+            docs = _doc_list = osc.DocumentList(osc.OnshapeClient.from_config())
             linked = sorted({l["did"] for _, l in _safe_links()})
 
-            def work():
-                _doc_cache.start(client)  # full list for searching, in parallel
-                return {"docs": client.documents(newer_than=data.get("since")),
-                        "linkedDocs": linked}
-            return work
+            return lambda: {"docs": docs.load(newer_than=data.get("since")),
+                            "linkedDocs": linked}
         if action == "allDocs":
-            return lambda: {"docs": _doc_cache.get()}
+            # Only asked for once you search: it can take many Onshape calls.
+            docs = _doc_list or osc.DocumentList(osc.OnshapeClient.from_config())
+            return lambda: {"docs": docs.load()}
         if action == "parts":
             client = osc.OnshapeClient.from_config()
             linked = [[l["eid"], l["partId"]] for _, l in _safe_links() if l["did"] == data["did"]]
@@ -633,6 +651,21 @@ def _resolve_links(client, doc, links):
                 osc.log("update: %s is now part %s (was %s)" % (l["name"], now, l["partId"]))
 
 
+def _changed_links(client, doc, links):
+    """(links whose geometry may be out of date, the workspace's microversion).
+
+    One Onshape call, or none for a version, which never changes. Worker thread.
+    """
+    mv = client.microversion(doc["did"], doc["wvmid"]) if doc["wvm"] == "w" else None
+
+    def current(topo):
+        # "exact" is missing on links saved before it existed, and False if
+        # Onshape changed during the export: those are always exported again.
+        return bool(topo and topo.get("exact")) and (mv is None or topo.get("mv") == mv)
+
+    return [l for l in links if not current(l["topo"])], mv
+
+
 def _update_progress(msg):
     _app.fireCustomEvent(UPDATE_EVENT, json.dumps({"type": "progress", "msg": msg}))
 
@@ -642,22 +675,26 @@ def _update_worker(jobs, clients):
     global _update_result
     t0 = time.time()
     res = {"paths": {}, "names": {}, "details": {}, "part_ids": {}, "old_topo": {},
-           "missing": [], "errors": [], "tmp": None}
+           "missing": [], "unchanged": 0, "errors": [], "tmp": None}
     try:
         res["tmp"] = tempfile.mkdtemp(prefix="onshapelink_")
         for job in jobs:
             doc = job["doc"]
             try:
                 client = clients[_doc_key(doc)]
+                links, mv = _changed_links(client, doc, job["links"])
+                res["unchanged"] += len(job["links"]) - len(links)
+                if not links:
+                    continue
                 # Only the linked Part Studios: the whole-document list can be slow.
                 current = {}
-                for eid in sorted({l["eid"] for l in job["links"]}):
+                for eid in sorted({l["eid"] for l in links}):
                     current.update(client.studio_parts(doc["did"], doc["wvm"], doc["wvmid"], eid))
                 # A deleted Part Studio has no parts, and no IDs to translate.
                 live = {eid for eid, _ in current}
-                _resolve_links(client, doc, [l for l in job["links"] if l["eid"] in live])
-                todo = [l for l in job["links"] if (l["eid"], l.get("now")) in current]
-                res["missing"] += [l["name"] for l in job["links"]
+                _resolve_links(client, doc, [l for l in links if l["eid"] in live])
+                todo = [l for l in links if (l["eid"], l.get("now")) in current]
+                res["missing"] += [l["name"] for l in links
                                    if (l["eid"], l.get("now")) not in current]
                 if not todo:
                     continue
@@ -665,7 +702,8 @@ def _update_worker(jobs, clients):
                 items = {(l["eid"], l["now"]): {"eid": l["eid"], "partId": l["now"],
                                                 "name": l["name"]} for l in todo}
                 paths, details = client.export_with_ids(
-                    doc["did"], doc["wvm"], doc["wvmid"], list(items.values()), res["tmp"])
+                    doc["did"], doc["wvm"], doc["wvmid"], list(items.values()), res["tmp"],
+                    mv=mv)
                 for l in todo:
                     k = (l["eid"], l["now"])
                     res["paths"][l["key"]] = paths[k]
@@ -723,8 +761,10 @@ class ApplyUpdateExecute(adsk.core.CommandEventHandler):
         global _update_pd, _update_result
         res, _update_result = _update_result, None
         try:
-            if res:
+            if res and res["paths"]:
                 _with_design_workspace(lambda: _apply_update(res))
+            elif res:
+                _apply_update(res)  # nothing to swap, just the summary
         except Exception as e:
             _report_error(e)
         finally:
@@ -753,8 +793,31 @@ def _apply_update(res):
         cam_remap.MODE = osc.load_config().get("cam_match", CAM_MATCH)
     except Exception:
         cam_remap.MODE = CAM_MATCH
+    osc.log("update: %d linked part(s) unchanged in Onshape" % res["unchanged"])
     osc.log("update: CAM matching mode is '%s'" % cam_remap.MODE)
     timer = _Timer("update on the main thread")
+
+    # Swapping gives a body new faces and edges, which breaks timeline features
+    # that refer to the old ones (Align, a sketch on a face). So leave a part
+    # alone if its geometry is the same.
+    changed, new_geometry = [], []
+    for (bf, l), k, topo in zip(targets, keys, old_topos):
+        try:
+            bodies = _bodies_from_file(res["paths"][k], l["name"])
+            if _already_imported(bf, bodies):
+                osc.log("update: %s has the same geometry, left alone" % l["name"])
+                _save_link(bf, l, res, k)
+                res["unchanged"] += 1
+                continue
+        except Exception:
+            bodies = None  # tried again, and reported, below
+        changed.append((bf, l, k, topo))
+        new_geometry.append(bodies)
+    targets = [(bf, l) for bf, l, _, _ in changed]
+    keys = [k for _, _, k, _ in changed]
+    old_topos = [topo for _, _, _, topo in changed]
+    timer.step("compare")
+
     maps = _old_maps(targets, old_topos) if cam_remap.MODE == "onshape_id" else {}
 
     # Remember what CAM selections point at before the geometry is replaced.
@@ -774,16 +837,13 @@ def _apply_update(res):
     for n, (bf, l) in enumerate(targets):
         k = keys[n]
         try:
-            bodies = _bodies_from_file(res["paths"][k], l["name"])
+            bodies = new_geometry[n] or _bodies_from_file(res["paths"][k], l["name"])
             timer.step("read file")
             _swap_bodies(bf, bodies)
             swapped.add(n)
             timer.step("swap")
-            l["name"] = res["names"].get(k, l["name"])
-            l["partId"] = res["part_ids"][k]
-            bf.attributes.add(ATTR_GROUP, ATTR_LINK, json.dumps(l))
+            _save_link(bf, l, res, k)
             _name_bodies(bf, l["name"])
-            _save_topology(bf, res["details"].get(k))
             timer.step("attributes")
             updated.append(l["name"])
         except Exception as e:
@@ -821,6 +881,8 @@ def _apply_update(res):
         _app.fireCustomEvent(UPDATE_EVENT, json.dumps({"type": "regen"}))
 
     msg = "Updated %d part(s) from Onshape. (CAM matching: %s)" % (len(updated), cam_remap.MODE)
+    if res["unchanged"]:
+        msg += "\n\nAlready up to date: %d part(s)." % res["unchanged"]
     if res["missing"]:
         msg += "\n\nNo longer in Onshape (left unchanged):\n  " + "\n  ".join(res["missing"])
     if failed or res["errors"]:
@@ -837,6 +899,16 @@ def _apply_update(res):
     if not devchannel.finish(ok=True, summary=msg, fixed=fixed, broken=broken,
                              updated=updated, failed=failed + res["errors"]):
         _ui.messageBox(msg, "OnshapeLink")
+
+
+def _save_link(bf, l, res, k):
+    """Store a part's current name, ID and topology after an update."""
+    name = res["names"].get(k, l["name"])
+    if name != l["name"]:
+        _name_bodies(bf, name)
+    l["name"], l["partId"] = name, res["part_ids"][k]
+    bf.attributes.add(ATTR_GROUP, ATTR_LINK, json.dumps(l))
+    _save_topology(bf, res["details"].get(k))
 
 
 def _swap_bodies(bf, new_bodies):
@@ -857,6 +929,90 @@ def _swap_bodies(bf, new_bodies):
             extra.deleteMe()
     finally:
         bf.finishEdit()
+
+
+# ---------------------------------------------------------------------------
+# Unlink command: tick parts to disconnect from Onshape. The geometry stays.
+# ---------------------------------------------------------------------------
+def _link_labels(links):
+    """A distinct label for each linked part, from its body's name in Fusion."""
+    out = []
+    for bf, l in links:
+        try:
+            name = bf.bodies.item(0).name
+        except Exception:  # e.g. the body was joined into another one
+            name = l["name"]
+        label, n = name, 2
+        while label in out:
+            label, n = "%s #%d" % (name, n), n + 1
+        out.append(label)
+    return out
+
+
+class UnlinkCreated(adsk.core.CommandCreatedEventHandler):
+    def notify(self, args):
+        cmd = args.command
+        try:
+            links = _links(_design())
+            if not links:
+                raise osc.OnshapeError("No linked Onshape parts in this design.")
+            links = list(zip(_link_labels(links), links))
+            cmd.okButtonText = "Unlink"
+            inputs = cmd.commandInputs
+            inputs.addTextBoxCommandInput(
+                "unlink_help", "",
+                "Tick the parts to unlink. They stay in this design, but Update from "
+                "Onshape no longer changes them.", 3, True)
+            for i, (label, _) in enumerate(links):
+                inputs.addBoolValueInput("part%d" % i, label, True, "", False)
+            for h, event in ((UnlinkValidate(), cmd.validateInputs),
+                             (UnlinkExecute(links), cmd.execute)):
+                event.add(h)
+                _handlers.append(h)
+        except Exception as e:
+            cmd.isAutoExecute = True  # nothing to ask, so no empty dialog
+            _report_error(e)
+
+
+def _ticked(inputs):
+    """Indexes of the ticked parts."""
+    out = []
+    for i in range(inputs.count):
+        box = adsk.core.BoolValueCommandInput.cast(inputs.item(i))
+        if box and box.value:
+            out.append(int(box.id[len("part"):]))
+    return out
+
+
+class UnlinkValidate(adsk.core.ValidateInputsEventHandler):
+    def notify(self, args):
+        args.areInputsValid = bool(_ticked(args.inputs))
+
+
+class UnlinkExecute(adsk.core.CommandEventHandler):
+    def __init__(self, links):
+        super().__init__()
+        self.links = links  # [(label, (BaseFeature, link dict))]
+
+    def notify(self, args):
+        try:
+            for i in _ticked(args.command.commandInputs):
+                label, (bf, _) = self.links[i]
+                _unlink(bf)
+                osc.log("unlinked %s" % label)
+        except Exception as e:
+            _report_error(e)
+
+
+def _unlink(bf):
+    """Forget the Onshape part behind a base feature; its bodies are not touched."""
+    for name in (ATTR_LINK, ATTR_TOPO):
+        attr = bf.attributes.itemByName(ATTR_GROUP, name)
+        if attr:
+            attr.deleteMe()
+    prefix = "Onshape: "
+    if bf.name.startswith(prefix):
+        bf.name = bf.name[len(prefix):]
 
 
 # ---------------------------------------------------------------------------
@@ -911,6 +1067,9 @@ def run(context):
                     "Re-fetch all linked Onshape parts and update them in place, "
                     "keeping your CAM setups.", UpdateCreated, "update"),
         ]
+        unlink = _define(CMD_UNLINK, "Unlink Onshape Parts",
+                         "Disconnect parts from Onshape. They stay in this design, but "
+                         "Update from Onshape no longer changes them.", UnlinkCreated)
         keys = _define(CMD_KEYS, "Onshape API Keys",
                        "Enter or change the Onshape API keys this add-in uses.", KeysCreated)
         _define(CMD_DO_LINK, "Import Onshape Parts", "Imports the parts picked in the panel.",
@@ -935,8 +1094,9 @@ def run(context):
                     ctrl = panel.controls.addCommand(cd)
                     ctrl.isPromoted = True
                     ctrl.isPromotedByDefault = True
-            if not panel.controls.itemById(keys.id):
-                panel.controls.addCommand(keys)  # in the panel's dropdown
+            for cd in (unlink, keys):  # in the panel's dropdown
+                if not panel.controls.itemById(cd.id):
+                    panel.controls.addCommand(cd)
         try:
             dev = bool(osc.read_config().get("dev_channel"))
         except Exception:
@@ -955,7 +1115,8 @@ def stop(context):
             panel = tab.toolbarPanels.itemById(_panel_id(tab))
             if panel:
                 panel.deleteMe()
-        for cid in (CMD_LINK, CMD_UPDATE, CMD_DO_LINK, CMD_APPLY_UPDATE, CMD_KEYS):
+        for cid in (CMD_LINK, CMD_UPDATE, CMD_DO_LINK, CMD_APPLY_UPDATE, CMD_UNLINK,
+                    CMD_KEYS):
             cd = _ui.commandDefinitions.itemById(cid)
             if cd:
                 cd.deleteMe()
